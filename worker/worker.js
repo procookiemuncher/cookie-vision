@@ -133,7 +133,11 @@ ${pageText}`;
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             contents: [{ parts: [{ text: fullPrompt }, ...imageParts] }],
-            generationConfig: { temperature: 0.2, maxOutputTokens: isChoice ? 1024 : 4096 },
+            generationConfig: {
+              temperature: 0,
+              maxOutputTokens: isChoice ? 2048 : 4096,
+              thinkingConfig: { thinkingBudget: 1024 },
+            },
           }),
         }
       );
@@ -142,8 +146,31 @@ ${pageText}`;
 
       if (!response.ok) return json({ error: "Gemini API error", details: data }, 500);
 
-      const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
-      if (!text) return json({ error: "Empty Gemini response", raw: data }, 500);
+      const candidate = data?.candidates?.[0];
+      const finishReason = candidate?.finishReason;
+      if (finishReason === "MAX_TOKENS") {
+        return json({ error: "Gemini response truncated (MAX_TOKENS)", finishReason, raw: data }, 500);
+      }
+
+      const parts = candidate?.content?.parts || [];
+      const text = parts
+        .filter((part) => !part.thought && typeof part.text === "string")
+        .map((part) => part.text)
+        .join("");
+
+      if (!text) {
+        return json(
+          {
+            error:
+              finishReason && finishReason !== "STOP"
+                ? `Empty Gemini response (${finishReason})`
+                : "Empty Gemini response",
+            finishReason,
+            raw: data,
+          },
+          500
+        );
+      }
 
       return json({ result: text, model: MODEL });
 
