@@ -84,7 +84,7 @@ FORMAT:
 - Format EVERY response EXACTLY like this (each on its own line, nothing else):
 
 ANSWER: [final answer]
-TYPE: [the literal characters a student would type into a fill-in-the-blank answer box for this question, nothing else - no LaTeX, no $ signs, no units unless the box asks for them. Examples: x=5, 3/4, 2.47, mitochondria. Write NONE if the question has no single short typed answer (essay, graphing, multiple paragraphs)]
+TYPE: [the literal plain text a student would type or paste into the answer box for this question — no LaTeX, no $ signs, no units unless the box asks for them. For short/math boxes give the exact value (e.g. x=5, 3/4, 2.47, mitochondria). For free-response, explanation, or short-essay questions, write the full clear plain-text response ready to paste. Write NONE only if the question cannot be answered in text (e.g. drawing a graph or plotting points)]
 STEP: [formula in LaTeX]
 STEP: [plug in numbers in LaTeX]
 STEP: [simplify in LaTeX]
