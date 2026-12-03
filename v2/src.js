@@ -9,7 +9,9 @@
 //  Ctrl+N / Alt+N → Next step (once revealed)
 //  Alt+B → Back a step
 //  Alt+V → Toggle show/hide
-//  Alt+T → Type the answer into the nearest fill-in box (FRQ)
+//  Alt+T → Type the answer into the nearest fill-in box (or copy if none)
+//  Ctrl+T / Control+T / Alt+C → Copy the answer to clipboard (FRQ)
+//  Paste an image on the page → Add screenshot as snapshot for Alt+S
 // ============================================================
 
 (function () {
@@ -193,6 +195,7 @@ STEP: [reasoning 2]`
   // ── State ─────────────────────────────────────────────────
   let steps = [], currentStep = 0, stepsRevealed = false, visible = false, autoHideTimer = null;
   let typeAnswer = "";
+  let lastAnswer = "";
   let boxAnswers = new Map(); // answer box element -> what to type (pages with several fill-in boxes)
 
   // ── Visibility ────────────────────────────────────────────
@@ -215,7 +218,7 @@ STEP: [reasoning 2]`
   }
 
   function clearStepsAndHide() {
-    steps = []; currentStep = 0; stepsRevealed = false; typeAnswer = ""; boxAnswers = new Map();
+    steps = []; currentStep = 0; stepsRevealed = false; typeAnswer = ""; lastAnswer = ""; boxAnswers = new Map();
     elStep.innerHTML = "";
     elCounter.textContent = "";
     clearChoiceMarks();
@@ -270,6 +273,8 @@ STEP: [reasoning 2]`
   const CHROME_SELECTOR = 'nav,header,footer,aside,[role="toolbar"],[role="navigation"],[role="banner"],[role="menu"],[role="menubar"],[role="contentinfo"],[class*="toolbar" i],[class*="navbar" i]';
 
   function getPageText() {
+    const sel = window.getSelection?.()?.toString().trim();
+    if (sel && sel.length >= 20) return sel.slice(0, 8000);
     shownPass++;
     const tags = ["h1","h2","h3","h4","p","li","td","th","label","span","div","pre","code"];
     const collect = onlyShown => {
@@ -397,7 +402,7 @@ STEP: [reasoning 2]`
       .replace(/\\sqrt\{([^{}]*)\}/g, "sqrt($1)")
       .replace(/\\(?:cdot|times)/g, "*").replace(/\\pi/g, "pi")
       .replace(/\\[a-zA-Z]+/g, "").replace(/[{}]/g, "").replace(/\s+/g, " ").trim();
-    return t.length > 60 ? "" : t;
+    return t.length > 4000 ? t.slice(0, 4000) : t;
   }
 
   function parseResponse(text) {
@@ -774,14 +779,14 @@ Be precise.`;
     return true;
   }
 
-  // ── Fill-in answer box (Alt+T) ─────────────────────────────
-  const ANSWER_BOX_SELECTOR = 'input:not([type]),input[type="text"],input[type="number"],input[type="tel"],textarea,[contenteditable="true"]';
+  // ── Fill-in answer box (Alt+T) & Copy (Ctrl+T / Alt+C) ─────
+  const ANSWER_BOX_SELECTOR = 'input:not([type]),input[type="text"],input[type="number"],input[type="tel"],input[type="email"],input[type="url"],textarea,[contenteditable="true"],[contenteditable="plaintext-only"],[contenteditable=""],[role="textbox"]';
 
   // Closest visible, editable box to the center of the screen — that's whatever
   // question the student is currently looking at, not some stray search bar.
   function findAnswerBoxes() {
     return deepQueryAll(ANSWER_BOX_SELECTOR).filter(el => {
-      if (root.contains(el) || el.disabled || el.readOnly) return false;
+      if (root.contains(el) || el.disabled || el.readOnly || el.closest(CHROME_SELECTOR)) return false;
       const id = `${el.id} ${el.className} ${el.name || ""}`.toLowerCase();
       if (/search|filter/.test(id)) return false;
       // counts boxes scrolled off-screen too, otherwise the list depends on where the tutor is scrolled
@@ -854,12 +859,51 @@ Be precise.`;
     if (el.value !== text) await simulateTyping(el, text);
   }
 
+  async function copyText(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.cssText = "position:fixed;left:-9999px;top:-9999px;opacity:0;";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      ta.remove();
+      return ok;
+    }
+  }
+
+  function getCopyableAnswer() {
+    if (boxAnswers.size) {
+      const box = findAnswerBox();
+      if (box && boxAnswers.has(box)) return boxAnswers.get(box);
+      return [...boxAnswers.values()].join("\n");
+    }
+    return typeAnswer || lastAnswer;
+  }
+
+  async function runCopyAnswer() {
+    const text = getCopyableAnswer();
+    if (!text) { console.log("[ss] copy: no answer from the last solve"); return; }
+    const ok = await copyText(text);
+    console.log("[ss] copy:", ok ? "ok" : "failed", JSON.stringify(text.slice(0, 120)));
+    if (ok) {
+      if (visible) elCounter.textContent = "copied";
+      for (let i = 0; i < 2; i++) {
+        setBusy(true); await new Promise(r => setTimeout(r, 120));
+        setBusy(false); await new Promise(r => setTimeout(r, 120));
+      }
+    }
+  }
+
   async function runTypeAnswer() {
     shownPass++;
-    if (!typeAnswer && !boxAnswers.size) { console.log("[ss] alt+t: no typed answer from the last solve"); return; }
+    if (!typeAnswer && !lastAnswer && !boxAnswers.size) { console.log("[ss] alt+t: no typed answer from the last solve"); return; }
     const box = findAnswerBox();
-    if (!box) { console.log("[ss] alt+t: no fillable box found on the page"); return; }
-    const text = boxAnswers.size ? boxAnswers.get(box) : typeAnswer;
+    if (!box) { console.log("[ss] alt+t: no fillable box found, copying to clipboard"); await runCopyAnswer(); return; }
+    const text = boxAnswers.size ? boxAnswers.get(box) : (typeAnswer || lastAnswer);
     if (!text) { console.log("[ss] alt+t: no answer for that box, click into the one you want or scroll it to the middle"); return; }
     console.log("[ss] alt+t: typing", JSON.stringify(text), "into", box.tagName, box.type || "", box.id || box.className || "");
     setBusy(true);
@@ -928,7 +972,7 @@ Be precise.`;
 
   async function solveCurrentPage() {
     clearChoiceMarks();
-    steps = []; currentStep = 0; stepsRevealed = false; typeAnswer = ""; boxAnswers = new Map();
+    steps = []; currentStep = 0; stepsRevealed = false; typeAnswer = ""; lastAnswer = ""; boxAnswers = new Map();
     hide();
     const ctx = takeSnapshots();
     const boxes = findAnswerBoxes();
@@ -964,7 +1008,10 @@ Be precise.`;
     steps = []; currentStep = 0; stepsRevealed = false;
 
     try {
-      const pageText = ctx.text + getPageText();
+      let pageText = ctx.text + getPageText();
+      if ((!pageText || pageText.length < 20) && ctx.images.length) {
+        pageText = "Solve the question shown in the attached image(s).";
+      }
       if (!pageText || pageText.length < 20) {
         elStep.innerHTML = `<span style="color:rgba(0,0,0,0.4);font-size:11px;font-family:monospace">no text found</span>`;
         show();
@@ -983,6 +1030,7 @@ Be precise.`;
         ...parsed.steps
       ];
       typeAnswer = parsed.type;
+      lastAnswer = plainAnswer(parsed.answer);
       currentStep = 0;
       await renderStep();
       root.style.setProperty("opacity", "1", "important");
@@ -995,11 +1043,32 @@ Be precise.`;
     }
   }
 
+  // ── Paste image snapshot (for cross-origin iframes / PDFs) ─
+  document.addEventListener("paste", (e) => {
+    if (e.target?.closest?.('input,textarea,[contenteditable],[role="textbox"]')) return;
+    const item = [...(e.clipboardData?.items || [])].find(it => it.type.startsWith("image/"));
+    if (!item) return;
+    const file = item.getAsFile();
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = async () => {
+      if (typeof reader.result !== "string") return;
+      snapshots.push({ text: "", images: [reader.result] });
+      console.log("[ss] pasted image snapshot", snapshots.length);
+      for (let i = 0; i < 2; i++) {
+        setBusy(true); await new Promise(r => setTimeout(r, 150));
+        setBusy(false); await new Promise(r => setTimeout(r, 150));
+      }
+    };
+    reader.readAsDataURL(file);
+  });
+
   // ── Keys ──────────────────────────────────────────────────
   document.addEventListener("keydown", (e) => {
     // use the physical key so mac option+letter (which types ß, ∂, etc) still works
     const k = /^Key[A-Z]$/.test(e.code) ? e.code.slice(3).toLowerCase() : e.key.toLowerCase();
-    if (e.ctrlKey && !e.altKey && k === "n") { e.preventDefault(); nextStep(); return; }
+    if (e.ctrlKey && !e.altKey && !e.metaKey && k === "n") { e.preventDefault(); nextStep(); return; }
+    if (e.ctrlKey && !e.altKey && !e.metaKey && k === "t") { e.preventDefault(); runCopyAnswer(); return; }
     if (!e.altKey) return;
     if (k === "s") { e.preventDefault(); runSolve(); }
     if (k === "p") { e.preventDefault(); takeSnapshot(); }
@@ -1008,6 +1077,7 @@ Be precise.`;
     if (k === "v") { e.preventDefault(); toggleVisible(); }
     if (k === "h") { e.preventDefault(); steps.length ? toggleSteps() : toggleVisible(); }
     if (k === "t") { e.preventDefault(); runTypeAnswer(); }
+    if (k === "c") { e.preventDefault(); runCopyAnswer(); }
   });
 
 })();

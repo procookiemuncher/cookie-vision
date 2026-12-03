@@ -19,4 +19,6 @@ javascript:(()=>{const s=document.createElement('script');s.src='https://procook
 | Next step | Alt+N or Ctrl+N | Option+N or Control+N |
 | Previous step | Alt+B | Option+B |
 | Show / hide | Alt+V | Option+V |
-| Type the answer into the nearest box (FRQ) | Alt+T | Option+T |
+| Type the answer into the nearest box (FRQ, copies if no box) | Alt+T | Option+T |
+| Copy the answer to clipboard (FRQ) | Ctrl+T or Alt+C | Control+T or Option+C |
+| Add screenshot to snapshots (when not in a text box) | Ctrl+V | Cmd+V |
