@@ -347,17 +347,43 @@ STEP: [reasoning 2]`
   const SKIP_TEXT_TAGS = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "TEXTAREA", "SELECT"]);
   const BLOCK_TEXT_TAGS = new Set(["H1", "H2", "H3", "H4", "H5", "H6", "P", "LI", "TD", "TH", "LABEL", "PRE", "CODE", "BLOCKQUOTE", "DT", "DD", "CAPTION", "LEGEND", "BUTTON"]);
 
+  // KaTeX / MathJax / bare MathML -> its TeX source (or the MathML text), so the words around it survive
+  const MATH_NODES = ".katex, mjx-container, math";
+  const tagOf = el => (el.tagName || "").toUpperCase();
+
+  function mathToText(m) {
+    const tex = m.querySelector?.('annotation[encoding="application/x-tex"]')?.textContent?.trim();
+    if (tex) return tex;
+    const mml = tagOf(m) === "MATH" ? m : m.querySelector?.("math");
+    return ((mml || m).textContent || "").trim().replace(/\s+/g, " ");
+  }
+
   function extractAccessibleText(el) {
-    const math = el.tagName === "MATH" ? el : el.querySelector?.(".katex-mathml math, mjx-assistive-mml math, math");
-    if (math) {
-      const mt = (math.textContent || "").trim().replace(/\s+/g, " ");
-      if (mt) return mt;
-    }
-    const raw = (el.innerText || el.textContent || "").trim().replace(/\s+/g, " ");
+    let raw;
+    if (el.matches?.(MATH_NODES)) raw = mathToText(el);
+    else if (el.querySelector?.(MATH_NODES)) {
+      // swap each formula for its plain text inside a copy, keep the sentence
+      const clone = el.cloneNode(true);
+      clone.querySelectorAll(MATH_NODES).forEach(m => {
+        if (clone.contains(m) && m.parentNode) m.replaceWith(clone.ownerDocument.createTextNode(` ${mathToText(m)} `));
+      });
+      clone.querySelectorAll('[aria-hidden="true"]').forEach(h => h.remove());
+      raw = clone.textContent || "";
+    } else raw = el.innerText || el.textContent || "";
+    raw = raw.trim().replace(/\s+/g, " ");
     if (raw) return raw;
     const alt = el.getAttribute?.("aria-label") || el.querySelector?.("img[alt]")?.getAttribute("alt") || "";
     return alt.trim().replace(/\s+/g, " ");
   }
+
+  const CONTAINER_TAGS = new Set(["DIV", "SECTION", "ARTICLE", "MAIN", "FORM", "FIELDSET", "UL", "OL", "TABLE", "TBODY", "THEAD", "TR"]);
+
+  // children whose text the parent's innerText would miss or mangle
+  const needsOwnWalk = c => {
+    const t = tagOf(c);
+    return t === "IFRAME" || t === "SVG" || t === "IMG" || Boolean(c.shadowRoot) || t.includes("-") && !c.matches(MATH_NODES)
+      || c.ownerDocument.defaultView?.getComputedStyle(c).display === "contents";
+  };
 
   function getPageText() {
     const sel = window.getSelection?.()?.toString().trim();
@@ -371,14 +397,22 @@ STEP: [reasoning 2]`
         // what the tutor can see goes first so a long page can't push the question out
         (viewportArea(el) > 0 ? onscreen : offscreen).push(t);
       };
+      const walkChildren = (nodes, owner) => {
+        for (const child of nodes) {
+          if (child.nodeType === 3) {
+            const dt = child.nodeValue.trim().replace(/\s+/g, " ");
+            if (dt.length > 2) pushText(owner, dt);
+          } else walk(child);
+        }
+      };
       const walk = node => {
         if (!node || root.contains(node)) return;
         if (node.nodeType === 1) {
-          const tag = node.tagName;
+          const tag = tagOf(node);
           if (SKIP_TEXT_TAGS.has(tag) || inChrome(node)) return;
           if (tag === "SVG") {
             const label = node.getAttribute("aria-label") || node.querySelector("title")?.textContent || "";
-            if (label.trim()) pushText(node, label.trim());
+            if (label.trim() && (!onlyShown || isShown(node))) pushText(node, label.trim());
             return;
           }
           if (tag === "IMG") {
@@ -390,27 +424,24 @@ STEP: [reasoning 2]`
             try { if (node.contentDocument?.body) walk(node.contentDocument.body); } catch (_) {}
             return;
           }
-          if (!node.getClientRects?.().length) return;
-          if (onlyShown && !isShown(node)) return;
-          if (node.shadowRoot) {
-            [...node.shadowRoot.childNodes].forEach(walk);
+          if (!node.getClientRects?.().length) {
+            // display:contents has no box of its own but its children still render
+            if (node.ownerDocument.defaultView?.getComputedStyle(node).display === "contents") walkChildren(node.childNodes, node);
             return;
           }
-          const hasBlockChild = [...node.children].some(c =>
-            BLOCK_TEXT_TAGS.has(c.tagName) || ["DIV", "SECTION", "ARTICLE", "MAIN", "FORM", "FIELDSET", "UL", "OL", "TABLE", "TBODY", "TR"].includes(c.tagName)
-          );
-          if (BLOCK_TEXT_TAGS.has(tag) || !hasBlockChild) {
+          if (onlyShown && !isShown(node)) return;
+          if (node.shadowRoot) {
+            walkChildren(node.shadowRoot.childNodes, node);
+            return;
+          }
+          const kids = [...node.children];
+          const mustDescend = kids.some(needsOwnWalk);
+          const hasBlockChild = mustDescend || kids.some(c => BLOCK_TEXT_TAGS.has(tagOf(c)) || CONTAINER_TAGS.has(tagOf(c)));
+          if (!mustDescend && (BLOCK_TEXT_TAGS.has(tag) || !hasBlockChild)) {
             pushText(node, extractAccessibleText(node));
             return;
           }
-          for (const child of node.childNodes) {
-            if (child.nodeType === 3) {
-              const dt = child.nodeValue.trim().replace(/\s+/g, " ");
-              if (dt.length > 2) pushText(node, dt);
-            } else {
-              walk(child);
-            }
-          }
+          walkChildren(node.childNodes, node);
         }
       };
       if (document.body) walk(document.body);
