@@ -338,6 +338,12 @@ STEP: [reasoning 2]`
   // Toolbars, menus and nav bars are noise; the question is never in them
   const CHROME_SELECTOR = 'nav,header,footer,aside,[role="toolbar"],[role="navigation"],[role="banner"],[role="menu"],[role="menubar"],[role="contentinfo"],[class*="toolbar" i],[class*="navbar" i]';
 
+  // <body class="has-navbar"> is common; matching body/html would throw away the whole page
+  function inChrome(el, extra = "") {
+    const hit = el.closest?.(CHROME_SELECTOR + extra);
+    return Boolean(hit) && hit.tagName !== "BODY" && hit.tagName !== "HTML";
+  }
+
   const SKIP_TEXT_TAGS = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "TEXTAREA", "SELECT"]);
   const BLOCK_TEXT_TAGS = new Set(["H1", "H2", "H3", "H4", "H5", "H6", "P", "LI", "TD", "TH", "LABEL", "PRE", "CODE", "BLOCKQUOTE", "DT", "DD", "CAPTION", "LEGEND", "BUTTON"]);
 
@@ -369,7 +375,7 @@ STEP: [reasoning 2]`
         if (!node || root.contains(node)) return;
         if (node.nodeType === 1) {
           const tag = node.tagName;
-          if (SKIP_TEXT_TAGS.has(tag) || node.closest?.(CHROME_SELECTOR)) return;
+          if (SKIP_TEXT_TAGS.has(tag) || inChrome(node)) return;
           if (tag === "SVG") {
             const label = node.getAttribute("aria-label") || node.querySelector("title")?.textContent || "";
             if (label.trim()) pushText(node, label.trim());
@@ -681,7 +687,7 @@ Be precise.`;
   // Strategy 1: radio / checkbox inputs and ARIA roles
   function groupsFromInputs() {
     const inputs = deepQueryAll('input[type="radio"],input[type="checkbox"],[role="radio"],[role="option"],[role="checkbox"]')
-      .filter(inp => !root.contains(inp) && !inp.disabled && !inp.closest?.(CHROME_SELECTOR) && (seeAll ? rendered(inp) : isShown(inp)));
+      .filter(inp => !root.contains(inp) && !inp.disabled && !inChrome(inp) && (seeAll ? rendered(inp) : isShown(inp)));
     const buckets = new Map();
     for (const inp of inputs) {
       const key = (inp.name && inp.ownerDocument.location + "#" + inp.name)
@@ -705,7 +711,7 @@ Be precise.`;
   function groupsFromAriaAndButtons() {
     const candidates = deepQueryAll('[aria-checked],[aria-pressed],[aria-selected],button')
       .filter(el => {
-        if (root.contains(el) || el.disabled || el.closest?.(CHROME_SELECTOR + ',[role="tablist"],[role="menu"]')) return false;
+        if (root.contains(el) || el.disabled || inChrome(el, ',[role="tablist"],[role="menu"]')) return false;
         const t = cleanText(el);
         return t.length > 0 && t.length <= 300 && (seeAll ? rendered(el) : isShown(el));
       });
@@ -771,7 +777,7 @@ Be precise.`;
   function groupsFromSiblings() {
     const groups = [];
     deepQueryAll("div,ul,ol,section,fieldset").forEach(parent => {
-      if (root.contains(parent) || parent.closest?.(CHROME_SELECTOR + ',[role="tablist"]')) return;
+      if (root.contains(parent) || inChrome(parent, ',[role="tablist"]')) return;
       let kids = [...parent.children].filter(k => (seeAll ? rendered(k) : viewportArea(k) > 0) && cleanText(k).length > 0);
       if (kids.length >= 3 && !isClickableChoice(kids[0])) kids = kids.slice(1);
       if (kids.length < 2 || kids.length > 8) return;
@@ -997,7 +1003,7 @@ Be precise.`;
   // question the student is currently looking at, not some stray search bar.
   function findAnswerBoxes() {
     const raw = deepQueryAll(ANSWER_BOX_SELECTOR).filter(el => {
-      if (root.contains(el) || el.disabled || el.readOnly || el.closest(CHROME_SELECTOR)) return false;
+      if (root.contains(el) || el.disabled || el.readOnly || inChrome(el)) return false;
       const id = `${el.id} ${el.className} ${el.name || ""}`.toLowerCase();
       if (/search|filter/.test(id)) return false;
       // counts boxes scrolled off-screen too, otherwise the list depends on where the tutor is scrolled
