@@ -1,0 +1,12 @@
+{
+  "name": "cookie-vision-tests",
+  "private": true,
+  "description": "jsdom test pages for v2/src.js (node tests/run.js, or --built to test v2/obs.js)",
+  "scripts": {
+    "test": "node run.js",
+    "test:built": "node run.js --built"
+  },
+  "devDependencies": {
+    "jsdom": "^30.1.3"
+  }
+}
