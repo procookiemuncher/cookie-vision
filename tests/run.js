@@ -368,6 +368,72 @@ test("multiple choice keeps the model's worked steps for Alt+H", async () => {
   noErrors(p);
 });
 
+const counter = p => p.doc.getElementById("__ss_counter__").textContent;
+const widgetShown = p => p.doc.getElementById("__ss_widget__").style.display !== "none" && p.doc.getElementById("__ss_widget__").style.opacity !== "0";
+
+test("worksheet with several boxes: answers fill in, Alt+H jumps to the worked steps", async () => {
+  const p = await load(`
+    <div class="row"><label for="q1">1) 1/2 + 1/4 =</label><input id="q1" type="text"></div>
+    <div class="row"><label for="q2">2) 2/3 x 3 =</label><input id="q2" type="text"></div>`,
+    { reply: () => "BOX 1: 3/4\nBOX 2: 2\nSTEP 1: $\\frac{1}{2} + \\frac{1}{4} = \\frac{2}{4} + \\frac{1}{4}$\nSTEP 1: $= \\frac{3}{4}$\nSTEP 2: $\\frac{2}{3} \\times 3 = 2$" });
+  await p.press("S");
+  has(stepHtml(p), "1. 3/4"); // answers come up first, as before
+  await p.press("H");
+  has(stepHtml(p), "<mfrac>");
+  assert.strictEqual(counter(p), "3/5");
+  await p.press("N"); await p.press("N");
+  has(stepHtml(p), "<mfrac>"); // question 2's step
+  p.doc.getElementById("q1").focus();
+  await p.press("T");
+  assert.strictEqual(p.doc.getElementById("q1").value, "3/4"); // STEP lines don't leak into the boxes
+  noErrors(p);
+});
+
+test("worksheet reply without steps behaves like before", async () => {
+  const p = await load(`
+    <div class="row"><label for="q1">1) hola</label><input id="q1" type="text"></div>
+    <div class="row"><label for="q2">2) adios</label><input id="q2" type="text"></div>`,
+    { reply: () => "BOX 1: hello\nBOX 2: goodbye" });
+  await p.press("S");
+  has(stepHtml(p), "1. hello");
+  await p.press("H");
+  assert.ok(widgetShown(p));
+  assert.strictEqual(counter(p), "2/2");
+  await p.press("H");
+  assert.ok(!widgetShown(p));
+  noErrors(p);
+});
+
+test("several multiple choice questions keep their worked steps", async () => {
+  const p = await load(`
+    <div class="q"><p>1. What is 1/2 + 1/4?</p>
+      <label><input type="radio" name="a">1/6</label><label><input type="radio" name="a">3/4</label><label><input type="radio" name="a">2/6</label></div>
+    <div class="q"><p>2. What is 2 + 2?</p>
+      <label><input type="radio" name="b">3</label><label><input type="radio" name="b">4</label><label><input type="radio" name="b">5</label></div>`,
+    { reply: () => "BOX 1: B\nBOX 2: B\nSTEP 1: $\\frac{1}{2} = \\frac{2}{4}$\nSTEP 2: $2 + 2 = 4$" });
+  await p.press("S");
+  assert.strictEqual(p.last().mode, "blanks");
+  assert.strictEqual(p.marked().length, 2);
+  await p.press("H");
+  has(stepHtml(p), "<mfrac>");
+  assert.strictEqual(counter(p), "2/3");
+  noErrors(p);
+});
+
+test("mixed page (box + multiple choice) keeps its worked steps", async () => {
+  const p = await load(`
+    <div class="q"><label for="q1">1) 1/2 + 1/4 =</label><input id="q1" type="text"></div>
+    <div class="q"><p>2. What is 2 + 2?</p>
+      <label><input type="radio" name="b">3</label><label><input type="radio" name="b">4</label><label><input type="radio" name="b">5</label></div>`,
+    { reply: () => "BOX 1: 3/4\nBOX 2: B\nSTEP 1: $\\frac{1}{2} + \\frac{1}{4} = \\frac{3}{4}$\nSTEP 2: $2 + 2 = 4$" });
+  await p.press("S");
+  has(stepHtml(p), "3/4", "B");
+  await p.press("H");
+  has(stepHtml(p), "<mfrac>");
+  assert.strictEqual(counter(p), "2/3");
+  noErrors(p);
+});
+
 test("LaTeX the renderer can't parse falls back to readable text", async () => {
   const p = await load(`<p>What is 12 times 12? Show your work.</p>`, { reply: () => "ANSWER: $\\frac{1}{$\nTYPE: x\nSTEP: x" });
   await p.press("S");
