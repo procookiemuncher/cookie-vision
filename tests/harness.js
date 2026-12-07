@@ -6,7 +6,9 @@ const fs = require("fs");
 const path = require("path");
 
 const BUILT = process.argv.includes("--built");
-const SRC = fs.readFileSync(path.join(__dirname, "..", "v2", BUILT ? "obs.js" : "src.js"), "utf8");
+// the built file already carries Temml; for src.js, wrap it the same way the build does
+const read = f => fs.readFileSync(path.join(__dirname, "..", "v2", f), "utf8");
+const SRC = BUILT ? read("obs.js") : `(function(){\n${read("vendor/temml.min.js")}\n${read("src.js")}\n})();`;
 const ROW = 30;
 
 const unhandled = [];
