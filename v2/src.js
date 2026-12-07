@@ -121,12 +121,12 @@ STEP: [reasoning 2]`
   style.textContent = `
     #${WIDGET_ID} {
       position: fixed !important;
-      bottom: 16px !important;
-      right: 18px !important;
+      bottom: 6px !important;
+      right: 10px !important;
       z-index: 2147483647 !important;
-      padding: 10px 18px !important;
-      min-width: 260px !important;
-      max-width: 440px !important;
+      padding: 4px 8px 12px 8px !important;
+      min-width: 0 !important;
+      max-width: 280px !important;
       background: transparent !important;
       border: none !important;
       border-radius: 6px !important;
@@ -135,28 +135,29 @@ STEP: [reasoning 2]`
       pointer-events: none !important;
       user-select: none !important;
       display: flex !important;
-      align-items: center !important;
-      justify-content: center !important;
+      align-items: flex-end !important;
+      justify-content: flex-end !important;
       box-sizing: border-box !important;
       transition: opacity 0.2s !important;
     }
     #__ss_step__ {
-      text-align: center !important;
-      line-height: 1.7 !important;
-      font-size: 14px !important;
+      text-align: right !important;
+      line-height: 1.4 !important;
+      font-size: 11px !important;
       font-family: Georgia, serif !important;
       color: rgba(0,0,0,1) !important;
     }
     #__ss_step__ mjx-container {
       display: inline !important;
       margin: 0 2px !important;
+      font-size: 95% !important;
     }
     #__ss_counter__ {
       position: absolute !important;
-      bottom: 3px !important;
-      right: 7px !important;
+      bottom: 1px !important;
+      right: 4px !important;
       font-family: monospace !important;
-      font-size: 8px !important;
+      font-size: 7px !important;
       letter-spacing: 0.06em !important;
       color: rgba(0,0,0,0.5) !important;
     }
@@ -821,13 +822,13 @@ Be precise.`;
   }
 
   // Every question's option group on the page (sorted top-to-bottom / DOM order). Never throws.
-  function findAllChoiceGroups() {
+  function findAllChoiceGroups(minGroups = 2) {
     seeAll = true; shownPass++;
     try {
       for (const strategy of [groupsFromInputs, groupsFromAriaAndButtons, allGroupsFromLetters, groupsFromSiblings]) {
         let groups = [];
         try { groups = strategy().filter(g => g.length >= 2); } catch (_) {}
-        if (groups.length >= 2) {
+        if (groups.length >= minGroups) {
           console.log("[ss] strategy", strategy.name, groups.length, "questions");
           return groups.sort((a, b) => {
             const pos = a[0].compareDocumentPosition(b[0]);
@@ -990,18 +991,20 @@ Be precise.`;
   }
 
   // ── Fill-in answer box (Alt+T) & Copy (Ctrl+T / Alt+C) ─────
-  const ANSWER_BOX_SELECTOR = 'input:not([type]),input[type="text"],input[type="number"],input[type="tel"],input[type="email"],input[type="url"],textarea,[contenteditable="true"],[contenteditable="plaintext-only"],[contenteditable=""],[role="textbox"]';
+  const ANSWER_BOX_SELECTOR = 'input:not([type]),input[type="text"],input[type="number"],input[type="tel"],input[type="email"],input[type="url"],textarea,select,[contenteditable="true"],[contenteditable="plaintext-only"],[contenteditable=""],[role="textbox"],[role="combobox"],.mq-editable-field,math-field,.cm-content';
 
   // Closest visible, editable box to the center of the screen — that's whatever
   // question the student is currently looking at, not some stray search bar.
   function findAnswerBoxes() {
-    return deepQueryAll(ANSWER_BOX_SELECTOR).filter(el => {
+    const raw = deepQueryAll(ANSWER_BOX_SELECTOR).filter(el => {
       if (root.contains(el) || el.disabled || el.readOnly || el.closest(CHROME_SELECTOR)) return false;
       const id = `${el.id} ${el.className} ${el.name || ""}`.toLowerCase();
       if (/search|filter/.test(id)) return false;
       // counts boxes scrolled off-screen too, otherwise the list depends on where the tutor is scrolled
       return isShown(el);
     });
+    // Avoid double-counting an inner textarea/span inside a MathQuill or rich editor wrapper
+    return raw.filter(el => !raw.some(other => other !== el && other.contains(el)));
   }
 
   function distFromCenter(el) {
@@ -1014,7 +1017,7 @@ Be precise.`;
   function findAnswerBox() {
     const candidates = findAnswerBoxes();
     if (!candidates.length) return null;
-    const focused = candidates.find(el => el.ownerDocument.activeElement === el);
+    const focused = candidates.find(el => el.ownerDocument.activeElement === el || el.contains?.(el.ownerDocument.activeElement));
     if (focused) return focused;
     return candidates.sort((a, b) => distFromCenter(a) - distFromCenter(b))[0];
   }
@@ -1026,10 +1029,10 @@ Be precise.`;
       if (boxes.some(o => o !== el && node.contains(o))) break;
       const t = cleanText(node);
       if (t) best = t;
-      if (t.length > 250) break;
+      if (t.length > 500) break;
       node = node.parentElement;
     }
-    return best.slice(0, 250);
+    return best.slice(0, 500);
   }
 
   function setNativeValue(el, value) {
@@ -1054,6 +1057,32 @@ Be precise.`;
   }
 
   async function fillAnswerBox(el, text) {
+    if (el.tagName === "SELECT") {
+      const opts = [...el.options].filter(o => !o.disabled);
+      const norm = text.trim().toLowerCase();
+      const match = opts.find(o => o.text.trim().toLowerCase() === norm || o.value.trim().toLowerCase() === norm)
+        || opts.find(o => o.text.trim().toLowerCase().includes(norm) || norm.includes(o.text.trim().toLowerCase()));
+      if (match) {
+        el.focus();
+        el.value = match.value;
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      return;
+    }
+    if (el.tagName === "MATH-FIELD") {
+      el.focus();
+      el.value = text;
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+      return;
+    }
+    if (el.classList?.contains("mq-editable-field")) {
+      const inner = el.querySelector("textarea") || el;
+      inner.focus();
+      await simulateTyping(inner, text);
+      return;
+    }
     el.focus();
     if (el.isContentEditable) {
       document.execCommand("selectAll", false, null);
@@ -1121,13 +1150,24 @@ Be precise.`;
     finally { setBusy(false); }
   }
 
+  function selectOptionsText(el) {
+    if (el.tagName !== "SELECT") return "";
+    return [...el.options].filter(o => !o.disabled && o.text.trim()).map(o => o.text.trim()).join(" | ");
+  }
+
+  function domOrderSort(a, b) {
+    if (a === b) return 0;
+    const pos = a.compareDocumentPosition(b);
+    return pos & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : pos & Node.DOCUMENT_POSITION_PRECEDING ? 1 : 0;
+  }
+
   // Page with several fill-in boxes (e.g. a list of Spanish questions): one request, one answer per box
   async function runBlanksSolve(boxes, ctx) {
-    boxes = boxes.sort((a, b) => {
-      const ra = a.getBoundingClientRect(), rb = b.getBoundingClientRect();
-      return (ra.top - rb.top) || (ra.left - rb.left);
-    });
-    const list = boxes.map((el, i) => `BOX ${i + 1} (nearby text: ${boxContext(el, boxes) || "none"})`).join("\n");
+    boxes = boxes.sort(domOrderSort);
+    const list = boxes.map((el, i) => {
+      const opts = selectOptionsText(el);
+      return `BOX ${i + 1} (${opts ? `dropdown, reply with exact option text: ${opts} | ` : ""}nearby text: ${boxContext(el, boxes) || "none"})`;
+    }).join("\n");
     const pageText = `${ctx.text}${getPageText()}\n\nFILL-IN BOXES (top to bottom):\n${list}`;
     const raw = await solveWithWorker(pageText, blanksPrompt, ctx.images);
     console.log("[ss] blanks reply:", JSON.stringify(raw.slice(0, 600)));
@@ -1138,6 +1178,49 @@ Be precise.`;
     }
     if (!boxAnswers.size) return false;
     steps = boxes.map((_, i) => `${i + 1}. ${(answers[i] || "—").replace(/&/g, "&amp;").replace(/</g, "&lt;")}`);
+    return true;
+  }
+
+  // Mixed page (boxes, dropdowns, and/or multiple choice questions): solve everything in one request
+  async function runMixedSolve(items, ctx) {
+    const allBoxEls = items.filter(it => it.kind === "box").map(it => it.el);
+    const allChoiceGroups = items.filter(it => it.kind === "choice").map(it => it.els);
+    const list = items.map((it, i) => {
+      if (it.kind === "choice") {
+        const opts = it.options.map(o => `${o.letter}. ${o.text.slice(0, 80)}`).join(" ; ");
+        return `BOX ${i + 1} (${it.multi ? "select all that apply, reply with comma-separated option letters" : "multiple choice, reply with the option letter only"}. question: ${groupContext(it.els, allChoiceGroups)} | OPTIONS: ${opts})`;
+      }
+      const opts = selectOptionsText(it.el);
+      return `BOX ${i + 1} (${opts ? `dropdown, reply with exact option text: ${opts} | ` : ""}nearby text: ${boxContext(it.el, allBoxEls) || "none"})`;
+    }).join("\n");
+    const raw = await solveWithWorker(`${ctx.text}${getPageText()}\n\nFILL-IN BOXES (top to bottom):\n${list}`, blanksPrompt, ctx.images);
+    console.log("[ss] mixed reply:", JSON.stringify(raw.slice(0, 600)));
+    const picks = [], summary = [];
+    for (const m of raw.matchAll(/^\s*BOX\s*(\d+)\s*[:.)-]\s*(.+)$/gim)) {
+      const idx = +m[1] - 1, it = items[idx];
+      if (!it) continue;
+      const reply = m[2].trim();
+      if (it.kind === "choice") {
+        if (it.multi) {
+          const pickedLetters = [...new Set([...reply.matchAll(/\b([A-Ha-h])\b/g)].map(x => x[1].toUpperCase()))];
+          const opts = pickedLetters.map(l => it.options.find(o => o.letter === l)).filter(Boolean);
+          if (opts.length) { opts.forEach(o => picks.push(o.el)); summary[idx] = opts.map(o => o.letter).join(","); }
+        } else {
+          const letter = reply.match(/^\(?([A-Ha-h])\b/)?.[1]?.toUpperCase();
+          const opt = it.options.find(o => o.letter === letter)
+            || it.options.find(o => o.text && reply.toLowerCase().includes(o.text.toLowerCase()));
+          if (opt) { picks.push(opt.el); summary[idx] = opt.letter; }
+        }
+      } else if (reply && !/^none$/i.test(reply)) {
+        boxAnswers.set(it.el, reply);
+        summary[idx] = reply;
+      }
+    }
+    if (!picks.length && !boxAnswers.size) return false;
+    if (picks.length) markChoices(picks);
+    steps = [
+      `<span style="font-size:8px;color:rgba(0,0,0,0.35);display:block;text-align:right;letter-spacing:0.08em;font-family:monospace">ans</span>${items.map((_, i) => `${i + 1}. ${escapeHtml(summary[i] || "—")}`).join(" ")}`
+    ];
     return true;
   }
 
@@ -1185,32 +1268,66 @@ Be precise.`;
     steps = []; currentStep = 0; stepsRevealed = false; typeAnswer = ""; lastAnswer = ""; boxAnswers = new Map();
     hide();
     const ctx = takeSnapshots();
-    const boxes = findAnswerBoxes();
-    if (boxes.length >= 2) {
-      console.log("[ss]", boxes.length, "answer boxes found, solving them one by one");
-      try {
-        if (await runBlanksSolve(boxes, ctx)) {
-          currentStep = 0;
-          stepsRevealed = true;
-          await renderStep();
-          clearTimeout(autoHideTimer);
-          autoHideTimer = setTimeout(hide, AUTO_HIDE_MS);
-          return;
+    const allBoxes = findAnswerBoxes();
+    const groups = findAllChoiceGroups(1);
+    // Drop boxes that live inside a detected choice group (e.g. "Other" input inside radio group)
+    const boxes = allBoxes.filter(b => !groups.some(g => g.some(el => el.contains(b))));
+    console.log("[ss] detected:", boxes.length, "boxes,", groups.length, "choice groups");
+
+    // 2+ items of any mix (multiple boxes, multiple MCQs, or mixed MCQ + box/dropdown)
+    if (boxes.length + groups.length >= 2) {
+      if (groups.length === 0) {
+        try {
+          if (await runBlanksSolve(boxes, ctx)) {
+            currentStep = 0;
+            stepsRevealed = true;
+            await renderStep();
+            clearTimeout(autoHideTimer);
+            autoHideTimer = setTimeout(hide, AUTO_HIDE_MS);
+            return;
+          }
+        } catch (e) {
+          if (e.fromWorker) return showError(e);
+          console.log("[ss] blanks failed", e);
         }
-      } catch (e) {
-        if (e.fromWorker) return showError(e);
-        console.log("[ss] blanks failed", e);
+      } else if (boxes.length === 0) {
+        try { if (await runAllChoicesSolve(groups, ctx)) return; }
+        catch (e) {
+          if (e.fromWorker) return showError(e);
+          console.log("[ss] multi-choice failed", e);
+        }
+      } else {
+        const items = [
+          ...boxes.map(el => ({ kind: "box", anchor: el, el })),
+          ...groups.map(els => ({
+            kind: "choice",
+            anchor: els[0],
+            els,
+            multi: isMultiChoice(els),
+            options: els.map((el, i) => ({ el, letter: String.fromCharCode(65 + i), text: cleanText(el).replace(/^\(?[A-Ha-h][.):]\s*/, "") }))
+          }))
+        ].sort((a, b) => domOrderSort(a.anchor, b.anchor));
+        try {
+          if (await runMixedSolve(items, ctx)) {
+            if (boxAnswers.size) {
+              currentStep = 0;
+              stepsRevealed = true;
+              await renderStep();
+              clearTimeout(autoHideTimer);
+              autoHideTimer = setTimeout(hide, AUTO_HIDE_MS);
+            }
+            return;
+          }
+        } catch (e) {
+          if (e.fromWorker) return showError(e);
+          console.log("[ss] mixed failed", e);
+        }
       }
     }
-    const groups = findAllChoiceGroups();
-    if (groups.length >= 2) {
-      try { if (await runAllChoicesSolve(groups, ctx)) return; }
-      catch (e) {
-        if (e.fromWorker) return showError(e);
-        console.log("[ss] multi-choice failed", e);
-      }
-    }
-    const choices = findChoiceGroup();
+
+    const choices = groups.length === 1
+      ? groups[0].map((el, i) => ({ el, letter: String.fromCharCode(65 + i), text: cleanText(el).replace(/^\(?[A-Ha-h][.):]\s*/, "") }))
+      : findChoiceGroup();
     if (!choices) console.log("[ss] no multiple choice group found");
     if (choices) {
       try {
