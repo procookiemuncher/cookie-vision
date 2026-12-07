@@ -174,13 +174,18 @@ ${pageText}`;
 
     // several fill-in boxes on one page (e.g. a list of vocab/translation questions)
     const blanksPrompt = `You are an expert tutor. The page below has several fill-in answer boxes, listed at the end under FILL-IN BOXES with the text nearest each one. Work out the correct answer for EACH box.${imageParts.length ? " Attached images are part of the questions." : ""}
-Reply with exactly one line per box and nothing else:
+Reply with one line per box first, then the worked steps, and nothing else:
 BOX 1: [exactly what the student should type]
 BOX 2: [exactly what the student should type]
+STEP 1: [work for box 1]
+STEP 1: [work for box 1]
+STEP 2: [work for box 2]
 
-- Type only the answer itself: no explanation, no LaTeX, no $ signs, no quotes
+- BOX lines: only the answer itself: no explanation, no LaTeX, no $ signs, no quotes
 - For language questions answer in the target language with correct accents and spelling
 - Keep the same numbering as the list; if a box has no determinable answer write BOX n: NONE
+- After ALL the BOX lines, give each math box 2-4 STEP n lines (n = its box number): each one equation in LaTeX wrapped in $...$ (fractions as \\frac{a}{b}), one small change from the previous step, ending at the answer
+- For a box needing reasoning give 1-2 STEP n lines, each one short sentence; skip steps for vocabulary, spelling and translation boxes
 
 PAGE TEXT:
 ${pageText}`;
