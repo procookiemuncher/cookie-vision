@@ -219,7 +219,7 @@ STEP: [reasoning 2]`
   const elCounter = document.getElementById("__ss_counter__");
 
   // ── State ─────────────────────────────────────────────────
-  let steps = [], currentStep = 0, stepsRevealed = false, visible = false, autoHideTimer = null;
+  let steps = [], workStart = 0, currentStep = 0, stepsRevealed = false, visible = false, autoHideTimer = null;
   let typeAnswer = "";
   let lastAnswer = "";
   let boxAnswers = new Map(); // answer box element -> what to type (pages with several fill-in boxes)
@@ -244,7 +244,7 @@ STEP: [reasoning 2]`
   }
 
   function clearStepsAndHide() {
-    steps = []; currentStep = 0; stepsRevealed = false; typeAnswer = ""; lastAnswer = ""; boxAnswers = new Map();
+    steps = []; workStart = 0; currentStep = 0; stepsRevealed = false; typeAnswer = ""; lastAnswer = ""; boxAnswers = new Map();
     elStep.innerHTML = "";
     elCounter.textContent = "";
     clearChoiceMarks();
@@ -385,14 +385,16 @@ STEP: [reasoning 2]`
   }
 
   // Alt+H: reveal the steps; press again to hide the whole widget (Alt+N steps forward from there)
+  // multi-question pages show their answers straight away, so the first Alt+H jumps to the worked steps instead
   function toggleSteps() {
     if (!steps.length) return;
-    if (stepsRevealed && visible) {
+    const workShowing = !workStart || currentStep >= workStart;
+    if (stepsRevealed && visible && workShowing) {
       hide();
       return;
     }
     stepsRevealed = true;
-    currentStep = steps.length > 1 ? 1 : 0;
+    currentStep = workStart || (steps.length > 1 ? 1 : 0);
     renderStep();
     show();
   }
@@ -1000,6 +1002,18 @@ Be precise.`;
     return best.slice(0, 500);
   }
 
+  // multi-question replies end with "STEP n:" lines; they go after the answers, tagged with their question number
+  function setStepsWithWork(answerSteps, raw, count) {
+    const work = [];
+    for (const m of raw.matchAll(/^\s*STEP\s*(\d+)\s*[:.)-]\s*(.+)$/gim)) {
+      const n = +m[1];
+      if (n >= 1 && n <= count) work.push({ n, html: `<span style="font-size:8px;color:rgba(0,0,0,0.35);display:block;text-align:right;letter-spacing:0.08em;font-family:monospace">${n}</span>${mathHtml(m[2].trim())}` });
+    }
+    work.sort((a, b) => a.n - b.n); // stable, so each question's steps keep their order
+    steps = [...answerSteps, ...work.map(w => w.html)];
+    workStart = work.length ? answerSteps.length : 0;
+  }
+
   // Several multiple choice questions: ONE request for all, then a dash on every correct option
   async function runAllChoicesSolve(groups, ctx) {
     const items = groups.map(els => ({
@@ -1031,7 +1045,7 @@ Be precise.`;
     }
     if (!picks.length) return false;
     markChoices(picks);
-    steps = [`<span style="font-size:8px;color:rgba(0,0,0,0.35);display:block;text-align:right;letter-spacing:0.08em;font-family:monospace">ans</span>${items.map((_, i) => `${i + 1}${letters[i] || "?"}`).join(" ")}`];
+    setStepsWithWork([`<span style="font-size:8px;color:rgba(0,0,0,0.35);display:block;text-align:right;letter-spacing:0.08em;font-family:monospace">ans</span>${items.map((_, i) => `${i + 1}${letters[i] || "?"}`).join(" ")}`], raw, items.length);
     return true;
   }
 
@@ -1401,7 +1415,7 @@ Be precise.`;
       if (boxes[i] && text && !/^none$/i.test(text)) { boxAnswers.set(boxes[i], text); answers[i] = text; }
     }
     if (!boxAnswers.size) return false;
-    steps = boxes.map((_, i) => `${i + 1}. ${(answers[i] || "—").replace(/&/g, "&amp;").replace(/</g, "&lt;")}`);
+    setStepsWithWork(boxes.map((_, i) => `${i + 1}. ${escapeHtml(answers[i] || "—")}`), raw, boxes.length);
     return true;
   }
 
@@ -1441,9 +1455,9 @@ Be precise.`;
     }
     if (!picks.length && !boxAnswers.size) return false;
     if (picks.length) markChoices(picks);
-    steps = [
+    setStepsWithWork([
       `<span style="font-size:8px;color:rgba(0,0,0,0.35);display:block;text-align:right;letter-spacing:0.08em;font-family:monospace">ans</span>${items.map((_, i) => `${i + 1}. ${escapeHtml(summary[i] || "—")}`).join(" ")}`
-    ];
+    ], raw, items.length);
     return true;
   }
 
@@ -1488,7 +1502,7 @@ Be precise.`;
 
   async function solveCurrentPage() {
     clearChoiceMarks();
-    steps = []; currentStep = 0; stepsRevealed = false; typeAnswer = ""; lastAnswer = ""; boxAnswers = new Map();
+    steps = []; workStart = 0; currentStep = 0; stepsRevealed = false; typeAnswer = ""; lastAnswer = ""; boxAnswers = new Map();
     hide();
     const ctx = takeSnapshots();
     const allBoxes = findAnswerBoxes();
@@ -1570,7 +1584,7 @@ Be precise.`;
     // stays hidden while solving; Alt+H reveals the answer
     elStep.style.color = "rgba(0,0,0,1)";
     elCounter.textContent = "";
-    steps = []; currentStep = 0; stepsRevealed = false;
+    steps = []; workStart = 0; currentStep = 0; stepsRevealed = false;
 
     try {
       let pageText = ctx.text + getPageText();
