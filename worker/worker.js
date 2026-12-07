@@ -92,7 +92,7 @@ export default {
       return new Response("Invalid JSON", { status: 400 });
     }
 
-    const { pageText, images, mode } = body;
+    const { pageText, images, mode, multi } = body;
 
     if (!pageText || pageText.length < 20) {
       return json({ error: "No page text provided" }, 400);
@@ -137,8 +137,16 @@ STEP: [rounded answer]
 PAGE TEXT:
 ${pageText}`;
 
-    // multiple choice only needs the letter, so skip the long worked solution
-    const choicePrompt = `You are an expert tutor. Pick the single correct option from OPTIONS for the question below.${imageParts.length ? " Attached images are part of the question." : ""}
+    // multiple choice only needs the letter(s), so skip the long worked solution
+    const choicePrompt = multi
+      ? `You are an expert tutor. Pick ALL correct options from OPTIONS for the select-all-that-apply question below.${imageParts.length ? " Attached images are part of the question." : ""}
+Reply with exactly two lines and nothing else:
+CHOICE: [comma-separated letters only, e.g. A, C]
+STEP: [one-line reason]
+
+PAGE TEXT:
+${pageText}`
+      : `You are an expert tutor. Pick the single correct option from OPTIONS for the question below.${imageParts.length ? " Attached images are part of the question." : ""}
 Reply with exactly two lines and nothing else:
 CHOICE: [letter only]
 STEP: [one-line reason]
