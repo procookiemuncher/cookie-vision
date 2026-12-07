@@ -22,6 +22,18 @@
 
   if (document.getElementById(WIDGET_ID)) return;
 
+  // the worker's access key rides on the bookmarklet's script URL (…/obs.js?k=KEY), so it never lives in this repo
+  const ACCESS_KEY = (() => {
+    try {
+      const srcs = [document.currentScript?.src, ...[...document.querySelectorAll('script[src*="obs.js"],script[src*="src.js"]')].map(s => s.src)];
+      for (const src of srcs) {
+        const k = src && new URL(src, location.href).searchParams.get("k");
+        if (k) return k;
+      }
+    } catch (_) {}
+    return "";
+  })();
+
   // ── Load MathJax ─────────────────────────────────────────
   // only \( \) : mathHtml() rewrites everything to that, so a stray price like $5 is left alone
   let mathBlocked = () => {};
@@ -538,7 +550,7 @@ STEP: [reasoning 2]`
       const res = await fetch(`${WORKER_URL}/solve`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ pageText, subject, prompt, images, multi, mode: promptOverride === mcqPrompt ? "choice" : promptOverride === blanksPrompt ? "blanks" : "solve" })
+        body: JSON.stringify({ key: ACCESS_KEY, pageText, subject, prompt, images, multi, mode: promptOverride === mcqPrompt ? "choice" : promptOverride === blanksPrompt ? "blanks" : "solve" })
       });
 
       if (!res.ok) {
