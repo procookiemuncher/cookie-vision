@@ -6,6 +6,14 @@ const json = (obj, status = 200) =>
     headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" },
   });
 
+// compares every character so the key can't be guessed one letter at a time from response timing
+function sameKey(given, expected) {
+  if (typeof given !== "string" || given.length !== expected.length) return false;
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) diff |= given.charCodeAt(i) ^ expected.charCodeAt(i);
+  return diff === 0;
+}
+
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
 
 const MAX_ATTEMPTS = 3;
@@ -90,6 +98,11 @@ export default {
       body = await request.json();
     } catch {
       return new Response("Invalid JSON", { status: 400 });
+    }
+
+    // once ACCESS_KEY is set in Cloudflare, only bookmarklets carrying it (…/obs.js?k=KEY) can spend the Gemini quota
+    if (env.ACCESS_KEY && !sameKey(body?.key, env.ACCESS_KEY)) {
+      return json({ error: "missing or wrong access key (add &k=YOUR_KEY to the bookmarklet's obs.js URL)" }, 401);
     }
 
     const { pageText, images, mode, multi } = body;
