@@ -8,6 +8,43 @@ const json = (obj, status = 200) =>
 
 const MAX_IMAGE_BYTES = 4 * 1024 * 1024;
 
+const MAX_ATTEMPTS = 3;
+const MAX_RETRY_WAIT_MS = 5000;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// how long Gemini asked us to wait, if it said
+function askedWait(response, data) {
+  const header = Number(response.headers.get("retry-after"));
+  if (header > 0) return header * 1000;
+  const info = data?.error?.details?.find?.((d) => d.retryDelay);
+  return info ? parseFloat(info.retryDelay) * 1000 : 0;
+}
+
+// retries rate limits, overloads and dropped connections; anything else comes straight back
+async function callGemini(url, init) {
+  for (let attempt = 1; ; attempt++) {
+    const backoff = 1000 * 2 ** (attempt - 1) + Math.random() * 250;
+    let response, raw;
+    try {
+      response = await fetch(url, init);
+      raw = await response.text();
+    } catch (err) {
+      if (attempt >= MAX_ATTEMPTS) throw err;
+      await sleep(backoff);
+      continue;
+    }
+    let data = null;
+    try {
+      data = JSON.parse(raw);
+    } catch {}
+    const transient = response.status === 408 || response.status === 429 || response.status >= 500;
+    const wait = transient ? askedWait(response, data) : 0;
+    // a long quota reset isn't worth hanging the widget for
+    if (!transient || attempt >= MAX_ATTEMPTS || wait > MAX_RETRY_WAIT_MS) return { response, data, raw };
+    await sleep(Math.max(wait, backoff));
+  }
+}
+
 // data URL or http(s) URL -> Gemini inlineData part (null if unusable)
 async function imagePart(src) {
   const m = /^data:(image\/[\w.+-]+);base64,(.+)$/.exec(src || "");
@@ -126,48 +163,49 @@ ${pageText}`;
     const fullPrompt = isChoice ? choicePrompt : mode === "blanks" ? blanksPrompt : solvePrompt;
 
     try {
-      const response = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent?key=${env.GEMINI_API_KEY}`,
+      const { response, data, raw } = await callGemini(
+        `https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`,
         {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", "x-goog-api-key": env.GEMINI_API_KEY },
           body: JSON.stringify({
             contents: [{ parts: [{ text: fullPrompt }, ...imageParts] }],
             generationConfig: {
               temperature: 0,
-              maxOutputTokens: isChoice ? 2048 : 4096,
+              // thinking tokens come out of this too, so leave plenty of room
+              maxOutputTokens: isChoice ? 8192 : 16384,
               thinkingConfig: { thinkingBudget: 1024 },
             },
           }),
         }
       );
 
-      const data = await response.json();
-
-      if (!response.ok) return json({ error: "Gemini API error", details: data }, 500);
-
-      const candidate = data?.candidates?.[0];
-      const finishReason = candidate?.finishReason;
-      if (finishReason === "MAX_TOKENS") {
-        return json({ error: "Gemini response truncated (MAX_TOKENS)", finishReason, raw: data }, 500);
+      if (!response.ok || !data) {
+        const e = data?.error;
+        const why = e?.message || raw.slice(0, 200) || "empty body";
+        return json({ error: `Gemini ${response.status}${e?.status ? ` ${e.status}` : ""}: ${why}`, details: data }, 500);
       }
 
+      const candidate = data.candidates?.[0];
+      const finishReason = candidate?.finishReason;
       const parts = candidate?.content?.parts || [];
-      const text = parts
+      let text = parts
         .filter((part) => !part.thought && typeof part.text === "string")
         .map((part) => part.text)
         .join("");
 
+      if (finishReason === "MAX_TOKENS") {
+        // keep whatever finished; the last line is probably cut in half
+        text = text.slice(0, text.lastIndexOf("\n") + 1);
+        if (!/^\s*(ANSWER:|CHOICE:|BOX\s*\d)/m.test(text)) {
+          return json({ error: "Gemini response truncated (MAX_TOKENS)", finishReason, raw: data }, 500);
+        }
+      }
+
       if (!text) {
+        const reason = data.promptFeedback?.blockReason || (finishReason !== "STOP" && finishReason);
         return json(
-          {
-            error:
-              finishReason && finishReason !== "STOP"
-                ? `Empty Gemini response (${finishReason})`
-                : "Empty Gemini response",
-            finishReason,
-            raw: data,
-          },
+          { error: reason ? `Empty Gemini response (${reason})` : "Empty Gemini response", finishReason, raw: data },
           500
         );
       }
