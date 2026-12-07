@@ -1064,13 +1064,33 @@ Be precise.`;
     const raw = deepQueryAll(ANSWER_BOX_SELECTOR).filter(el => {
       if (root.contains(el) || el.disabled || el.readOnly || inChrome(el)) return false;
       const id = `${el.id} ${el.className} ${el.name || ""}`.toLowerCase();
-      if (/search|filter/.test(id)) return false;
+      if (/search|filter/.test(id) || isSettingsControl(el)) return false;
       // counts boxes scrolled off-screen too, otherwise the list depends on where the tutor is scrolled
       return isShown(el);
     });
     // Avoid double-counting an inner textarea/span inside a MathQuill or rich editor wrapper
     return raw.filter(el => !raw.some(other => other !== el && other.contains(el)));
   }
+
+  // font size / language / sort-by dropdowns are page settings, not questions
+  const SETTINGS_WORDS = /\b(font|text ?size|zoom|dark ?mode|language|locale|sort( by)?|per ?page|settings?|preferences?|playback|speed|volume|accessibility)\b/i;
+  function isSettingsControl(el) {
+    if (tagOf(el) !== "SELECT" && el.getAttribute("role") !== "combobox") return false;
+    if (el.closest('[class*="setting" i],[id*="setting" i],[class*="preference" i]')) return true;
+    const own = `${el.id} ${el.name || ""} ${el.getAttribute("aria-label") || ""}`;
+    // the label's own words only (a <label> wrapping the select would also contain every option)
+    const label = el.labels?.[0] || el.closest("label");
+    let labelText = "";
+    if (label) {
+      const clone = label.cloneNode(true);
+      clone.querySelectorAll("select,option,[role=listbox]").forEach(n => n.remove());
+      labelText = cleanText(clone);
+    }
+    return SETTINGS_WORDS.test(own) || (labelText.length <= 30 && SETTINGS_WORDS.test(labelText));
+  }
+
+  // essay-style boxes want a written response, not a one-word fill-in
+  const isLongForm = el => tagOf(el) === "TEXTAREA" || (el.isContentEditable && !el.closest(".mq-editable-field,.cm-content"));
 
   function distFromCenter(el) {
     const win = el.ownerDocument.defaultView;
@@ -1101,7 +1121,9 @@ Be precise.`;
   }
 
   function setNativeValue(el, value) {
-    const proto = el.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    if (!/^(INPUT|TEXTAREA)$/.test(el.tagName)) throw new Error(`can't set a value on <${el.tagName.toLowerCase()}>`);
+    const win = el.ownerDocument.defaultView || window;
+    const proto = el.tagName === "TEXTAREA" ? win.HTMLTextAreaElement.prototype : win.HTMLInputElement.prototype;
     const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
     setter ? setter.call(el, value) : (el.value = value);
   }
@@ -1121,19 +1143,64 @@ Be precise.`;
     el.dispatchEvent(new Event("change", { bubbles: true }));
   }
 
+  // The dropdown option that matches the model's reply. Blank and "Choose…" placeholders never match,
+  // and "4" picks 4 over 14: exact match first, then the option named as a whole word in the reply.
+  const PLACEHOLDER_RE = /^(choose|select|pick)\b|^-+.*-+$|^\.{3}$|^…$/i;
+  const optKey = t => (t || "").trim().toLowerCase().replace(/^["'(\[]+|[.,;:!?"')\]]+$/g, "").trim();
+  const escapeRe = t => t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const wordIn = (hay, needle) => new RegExp(`(^|[^\\p{L}\\p{N}])${escapeRe(needle)}($|[^\\p{L}\\p{N}])`, "u").test(hay);
+
+  function bestOption(options, reply) {
+    const real = options.filter(o => optKey(o.text) && !PLACEHOLDER_RE.test(o.text.trim()));
+    const norm = optKey(reply), head = optKey(reply.replace(/\s*[([—–:-].*$/, ""));
+    if (!norm) return null;
+    return real.find(o => optKey(o.text) === norm || (o.value && optKey(o.value) === norm))
+      || real.find(o => optKey(o.text) === head)
+      || real.filter(o => wordIn(norm, optKey(o.text))).sort((a, b) => b.text.length - a.text.length)[0]
+      || (norm.length >= 3 && real.find(o => wordIn(optKey(o.text), norm)))
+      || null;
+  }
+
+  function clickLikeUser(el) {
+    const win = el.ownerDocument.defaultView;
+    for (const type of ["pointerdown", "mousedown", "pointerup", "mouseup", "click"]) {
+      const Ev = type.startsWith("pointer") && win.PointerEvent ? win.PointerEvent : win.MouseEvent;
+      el.dispatchEvent(new Ev(type, { bubbles: true, cancelable: true, view: win }));
+    }
+  }
+
+  // <div role="combobox">: open it, then click the matching option in its listbox
+  async function fillCombobox(el, text) {
+    const inner = el.querySelector?.("input,textarea");
+    if (inner) return fillAnswerBox(inner, text);
+    const doc = el.ownerDocument;
+    const listFor = () => {
+      const ids = `${el.getAttribute("aria-controls") || ""} ${el.getAttribute("aria-owns") || ""}`.trim().split(/\s+/).filter(Boolean);
+      const lists = ids.map(id => doc.getElementById(id)).filter(Boolean);
+      if (!lists.length) lists.push(...[...doc.querySelectorAll('[role="listbox"]')].filter(l => l.getClientRects().length));
+      return lists.flatMap(l => [...l.querySelectorAll('[role="option"]')]).filter(o => o.getClientRects().length && o.getAttribute("aria-disabled") !== "true");
+    };
+    el.focus?.();
+    if (!listFor().length) { clickLikeUser(el); await new Promise(r => setTimeout(r, 60)); }
+    const match = bestOption(listFor().map(o => ({ el: o, text: cleanText(o), value: o.getAttribute("data-value") || "" })), text);
+    if (!match) return false;
+    match.el.scrollIntoView?.({ block: "nearest" });
+    clickLikeUser(match.el);
+    return true;
+  }
+
   async function fillAnswerBox(el, text) {
     if (el.tagName === "SELECT") {
-      const opts = [...el.options].filter(o => !o.disabled);
-      const norm = text.trim().toLowerCase();
-      const match = opts.find(o => o.text.trim().toLowerCase() === norm || o.value.trim().toLowerCase() === norm)
-        || opts.find(o => o.text.trim().toLowerCase().includes(norm) || norm.includes(o.text.trim().toLowerCase()));
-      if (match) {
-        el.focus();
-        el.value = match.value;
-        el.dispatchEvent(new Event("input", { bubbles: true }));
-        el.dispatchEvent(new Event("change", { bubbles: true }));
-      }
-      return;
+      const match = bestOption([...el.options].filter(o => !o.disabled), text);
+      if (!match) return false;
+      el.focus();
+      el.value = match.value;
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+      return true;
+    }
+    if (el.getAttribute("role") === "combobox" && !/^(INPUT|TEXTAREA)$/.test(el.tagName) && !el.isContentEditable) {
+      return fillCombobox(el, text);
     }
     if (el.tagName === "MATH-FIELD") {
       el.focus();
@@ -1193,12 +1260,14 @@ Be precise.`;
     if (!text) { console.log("[ss] copy: no answer from the last solve"); return; }
     const ok = await copyText(text);
     console.log("[ss] copy:", ok ? "ok" : "failed", JSON.stringify(text.slice(0, 120)));
-    if (ok) {
-      if (visible) elCounter.textContent = "copied";
-      for (let i = 0; i < 2; i++) {
-        setBusy(true); await new Promise(r => setTimeout(r, 120));
-        setBusy(false); await new Promise(r => setTimeout(r, 120));
-      }
+    if (ok) await flashCopied();
+  }
+
+  async function flashCopied() {
+    if (visible) elCounter.textContent = "copied";
+    for (let i = 0; i < 2; i++) {
+      setBusy(true); await new Promise(r => setTimeout(r, 120));
+      setBusy(false); await new Promise(r => setTimeout(r, 120));
     }
   }
 
@@ -1211,13 +1280,25 @@ Be precise.`;
     if (!text) { console.log("[ss] alt+t: no answer for that box, click into the one you want or scroll it to the middle"); return; }
     console.log("[ss] alt+t: typing", JSON.stringify(text), "into", box.tagName, box.type || "", box.id || box.className || "");
     setBusy(true);
-    try { await fillAnswerBox(box, text); console.log("[ss] alt+t: box value is now", JSON.stringify(box.value ?? box.textContent)); }
-    finally { setBusy(false); }
+    try {
+      if (await fillAnswerBox(box, text) === false) throw new Error("no matching option");
+      console.log("[ss] alt+t: box value is now", JSON.stringify(box.value ?? box.textContent));
+    } catch (e) {
+      console.log("[ss] alt+t: couldn't type into that box, copying instead", e);
+      if (await copyText(text)) flashCopied();
+    } finally { setBusy(false); }
   }
 
   function selectOptionsText(el) {
     if (el.tagName !== "SELECT") return "";
-    return [...el.options].filter(o => !o.disabled && o.text.trim()).map(o => o.text.trim()).join(" | ");
+    return [...el.options].filter(o => !o.disabled && o.text.trim() && !PLACEHOLDER_RE.test(o.text.trim())).map(o => o.text.trim()).join(" | ");
+  }
+
+  function boxKind(el) {
+    const opts = selectOptionsText(el);
+    if (opts) return `dropdown, reply with exact option text: ${opts} | `;
+    if (isLongForm(el)) return "written response box, reply with the full answer on one line | ";
+    return "";
   }
 
   function domOrderSort(a, b) {
@@ -1230,8 +1311,7 @@ Be precise.`;
   async function runBlanksSolve(boxes, ctx) {
     boxes = boxes.sort(domOrderSort);
     const list = boxes.map((el, i) => {
-      const opts = selectOptionsText(el);
-      return `BOX ${i + 1} (${opts ? `dropdown, reply with exact option text: ${opts} | ` : ""}nearby text: ${boxContext(el, boxes) || "none"})`;
+      return `BOX ${i + 1} (${boxKind(el)}nearby text: ${boxContext(el, boxes) || "none"})`;
     }).join("\n");
     const pageText = `${ctx.text}${getPageText()}\n\nFILL-IN BOXES (top to bottom):\n${list}`;
     const raw = await solveWithWorker(pageText, blanksPrompt, ctx.images);
@@ -1255,8 +1335,7 @@ Be precise.`;
         const opts = it.options.map(o => `${o.letter}. ${o.text.slice(0, 80)}`).join(" ; ");
         return `BOX ${i + 1} (${it.multi ? "select all that apply, reply with comma-separated option letters" : "multiple choice, reply with the option letter only"}. question: ${groupContext(it.els, allChoiceGroups)} | OPTIONS: ${opts})`;
       }
-      const opts = selectOptionsText(it.el);
-      return `BOX ${i + 1} (${opts ? `dropdown, reply with exact option text: ${opts} | ` : ""}nearby text: ${boxContext(it.el, allBoxEls) || "none"})`;
+      return `BOX ${i + 1} (${boxKind(it.el)}nearby text: ${boxContext(it.el, allBoxEls) || "none"})`;
     }).join("\n");
     const raw = await solveWithWorker(`${ctx.text}${getPageText()}\n\nFILL-IN BOXES (top to bottom):\n${list}`, blanksPrompt, ctx.images);
     console.log("[ss] mixed reply:", JSON.stringify(raw.slice(0, 600)));
@@ -1334,13 +1413,18 @@ Be precise.`;
     hide();
     const ctx = takeSnapshots();
     const allBoxes = findAnswerBoxes();
-    const groups = findAllChoiceGroups(1);
+    let groups = findAllChoiceGroups(1);
     // Drop boxes that live inside a detected choice group (e.g. "Other" input inside radio group)
     const boxes = allBoxes.filter(b => !groups.some(g => g.some(el => el.contains(b))));
+    // one essay box next to a loose row of buttons: the buttons are page furniture, give the essay the full solve
+    if (boxes.length === 1 && isLongForm(boxes[0]) && /Siblings|Buttons/.test(groups.strategy || "")) groups = [];
     console.log("[ss] detected:", boxes.length, "boxes,", groups.length, "choice groups");
 
+    // a lone dropdown goes through the fill-in path so the model sees its options and Alt+T can pick one
+    const loneDropdown = boxes.length === 1 && !groups.length && tagOf(boxes[0]) === "SELECT";
+
     // 2+ items of any mix (multiple boxes, multiple MCQs, or mixed MCQ + box/dropdown)
-    if (boxes.length + groups.length >= 2) {
+    if (boxes.length + groups.length >= 2 || loneDropdown) {
       if (groups.length === 0) {
         try {
           if (await runBlanksSolve(boxes, ctx)) {
