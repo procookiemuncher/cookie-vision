@@ -720,6 +720,7 @@ Be precise.`;
     return els.some(e =>
       e.matches?.('input[type="checkbox"],[role="checkbox"]')
       || e.querySelector?.('input[type="checkbox"],[role="checkbox"]')
+      || e.control?.type === "checkbox"
       || e.closest?.('[aria-multiselectable="true"]')
     );
   }
@@ -727,7 +728,7 @@ Be precise.`;
   // Strategy 1: radio / checkbox inputs and ARIA roles
   function groupsFromInputs() {
     const inputs = deepQueryAll('input[type="radio"],input[type="checkbox"],[role="radio"],[role="option"],[role="checkbox"]')
-      .filter(inp => !root.contains(inp) && !inp.disabled && !inChrome(inp) && (seeAll ? rendered(inp) : isShown(inp)));
+      .filter(inp => !root.contains(inp) && !inp.disabled && !inChrome(inp));
     const buckets = new Map();
     for (const inp of inputs) {
       const key = (inp.name && inp.ownerDocument.location + "#" + inp.name)
@@ -740,18 +741,29 @@ Be precise.`;
     const groups = [];
     for (const members of buckets.values()) {
       if (members.length < 2 || members.length > 10) continue;
+      // custom radios hide the real input (display:none / opacity:0); what counts is the row you click
       const els = members.map(m => optionElementFor(m, members));
       if (new Set(els).size !== els.length) continue;
+      if (!els.every(el => seeAll ? rendered(el) : isShown(el))) continue;
       groups.push(els);
     }
     return groups;
   }
 
+  // Page controls, never answer options
+  const NAV_WORDS = /^(back|next|prev(ious)?|continue|submit|check( (my )?answers?)?|skip|save|cancel|close|done|finish|start|restart|retry|try again|hint|reset|clear|help|menu|home|log ?out|sign ?out|go back|go on|ok)\b|^[<>«»‹›←→]+$/i;
+  const isNavControl = el => {
+    const t = cleanText(el);
+    return t.length <= 25 && NAV_WORDS.test(t.replace(/^[\s<«‹←]+|[\s>»›→]+$/g, "") || t);
+  };
+  // a real link to another page (as opposed to href="#" / javascript: buttons)
+  const isNavLink = el => tagOf(el) === "A" && /^(?!#|javascript:)\S/i.test(el.getAttribute("href") || "");
+
   // Strategy 2: ARIA checked/pressed/selected or button choice groups inside a question container
   function groupsFromAriaAndButtons() {
     const candidates = deepQueryAll('[aria-checked],[aria-pressed],[aria-selected],button')
       .filter(el => {
-        if (root.contains(el) || el.disabled || inChrome(el, ',[role="tablist"],[role="menu"]')) return false;
+        if (root.contains(el) || el.disabled || inChrome(el, ',[role="tablist"],[role="menu"]') || isNavControl(el)) return false;
         const t = cleanText(el);
         return t.length > 0 && t.length <= 300 && (seeAll ? rendered(el) : isShown(el));
       });
@@ -806,12 +818,13 @@ Be precise.`;
   // Strategy 4: a short row of similar, clickable siblings (allowing a leading prompt or nested button)
   function isClickableChoice(el) {
     const win = el.ownerDocument.defaultView;
+    if (isNavLink(el) || isNavControl(el)) return false;
     const own = el.tagName === "BUTTON" || el.tagName === "LABEL" || el.tagName === "A"
       || el.getAttribute("tabindex") !== null || el.getAttribute("role") === "button"
       || win?.getComputedStyle(el).cursor === "pointer";
     if (own) return true;
     const inner = el.querySelector?.('button,a,label,[role="button"],[role="radio"],[role="checkbox"],[tabindex]');
-    return Boolean(inner && cleanText(inner).length > 0);
+    return Boolean(inner && !isNavLink(inner) && !isNavControl(inner) && cleanText(inner).length > 0);
   }
 
   function groupsFromSiblings() {
@@ -839,33 +852,30 @@ Be precise.`;
     return best;
   }
 
-  // Strategy 3 variant for pages with many questions: one group per run of A/B/C… options
+  // Strategy 3 variant for pages with many questions: walk the A/B/C… hits in page order and start a
+  // new question at every A. Works whether each question has its own wrapper or they're all flat siblings.
   function allGroupsFromLetters() {
-    const hits = [];
+    let hits = [];
     deepQueryAll("label,li,button,p,span,div").forEach(el => {
       if (root.contains(el) || !isShown(el)) return;
       const hit = letterMatchEl(el);
-      if (hit) hits.push(hit);
+      if (hit && !hits.some(h => h.el === hit.el)) hits.push(hit);
     });
+    // "A. Carrot B. Apple" on the wrapper and "A. Carrot" on the row: keep the row
+    hits = hits.filter(h => !hits.some(o => o !== h && o.letter === h.letter && h.el.contains(o.el)));
+    hits.sort((a, b) => domOrderSort(a.el, b.el));
     const groups = [];
-    for (const a of hits.filter(h => h.letter === "A")) {
-      // widen from this A until the container would hold another question's A
-      let node = a.el, best = null;
-      while (node.parentElement && node.parentElement !== node.ownerDocument.body) {
-        const up = node.parentElement;
-        if (hits.some(h => h !== a && h.letter === "A" && up.contains(h.el))) break;
-        node = up; best = up;
-      }
-      if (!best) continue;
-      const byLetter = {};
-      hits.filter(h => best.contains(h.el)).forEach(h => {
-        if (!byLetter[h.letter] || h.len < byLetter[h.letter].len) byLetter[h.letter] = h;
-      });
-      const letters = Object.keys(byLetter).sort();
-      if (letters.length >= 2 && letters[0] === "A" && letters[1] === "B") groups.push(letters.map(l => byLetter[l].el));
+    let cur = null;
+    for (const h of hits) {
+      if (h.letter === "A") { cur = [h]; groups.push(cur); continue; }
+      if (cur && h.letter.charCodeAt(0) === cur[cur.length - 1].letter.charCodeAt(0) + 1) cur.push(h);
     }
-    return groups;
+    return groups.filter(g => g.length >= 2).map(g => g.map(h => h.el));
   }
+
+  // Label + input rows look like a row of clickable options; real options don't hold their own text boxes
+  // (one "Other: ___" option is fine)
+  const notFillIns = g => g.filter(el => el.querySelector?.(ANSWER_BOX_SELECTOR)).length < 2;
 
   // Every question's option group on the page (sorted top-to-bottom / DOM order). Never throws.
   function findAllChoiceGroups(minGroups = 2) {
@@ -873,13 +883,12 @@ Be precise.`;
     try {
       for (const strategy of [groupsFromInputs, groupsFromAriaAndButtons, allGroupsFromLetters, groupsFromSiblings]) {
         let groups = [];
-        try { groups = strategy().filter(g => g.length >= 2); } catch (_) {}
+        try { groups = strategy().filter(g => g.length >= 2 && notFillIns(g)); } catch (_) {}
         if (groups.length >= minGroups) {
           console.log("[ss] strategy", strategy.name, groups.length, "questions");
-          return groups.sort((a, b) => {
-            const pos = a[0].compareDocumentPosition(b[0]);
-            return pos & Node.DOCUMENT_POSITION_FOLLOWING ? -1 : pos & Node.DOCUMENT_POSITION_PRECEDING ? 1 : 0;
-          });
+          groups.sort((a, b) => domOrderSort(a[0], b[0]));
+          groups.strategy = strategy.name;
+          return groups;
         }
       }
       return [];
@@ -891,6 +900,16 @@ Be precise.`;
     let node = els[0];
     while (node.parentElement && !els.every(e => node.contains(e))) node = node.parentElement;
     const others = groups.flat().filter(e => !els.includes(e));
+    if (others.some(o => node.contains(o))) {
+      // flat list of questions: the question is the run of siblings right before this group's first option
+      let first = els[0];
+      while (first.parentElement !== node) first = first.parentElement;
+      const parts = [];
+      for (let sib = first.previousElementSibling; sib && parts.length < 3 && !others.some(o => sib.contains(o)); sib = sib.previousElementSibling) {
+        parts.unshift(cleanText(sib));
+      }
+      return parts.join(" ").slice(-500);
+    }
     let best = cleanText(node);
     while (node.parentElement && node.parentElement !== node.ownerDocument.body) {
       const up = node.parentElement;
@@ -941,7 +960,7 @@ Be precise.`;
   function findChoiceGroup() {
     for (const strategy of [groupsFromInputs, groupsFromAriaAndButtons, groupsFromLetters, groupsFromSiblings]) {
       let els = null;
-      try { els = pickBestGroup(strategy()); } catch (_) {}
+      try { els = pickBestGroup(strategy().filter(notFillIns)); } catch (_) {}
       if (els) {
         console.log("[ss] strategy", strategy.name, els.length, "options");
         return els.map((el, i) => ({
