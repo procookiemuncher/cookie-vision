@@ -27,4 +27,4 @@ javascript:(()=>{const s=document.createElement('script');s.src='https://procook
 
 ## Tests
 
-`cd tests && npm install && npm test` runs the test pages in jsdom against `v2/src.js` with a fake worker. `npm run test:built` runs the same pages against the built `v2/obs.js` (rebuild it first with `node dev/build.js`).
+`cd tests && npm install && npm test` runs the test pages in jsdom against `v2/src.js` with a fake worker. `npm run test:built` runs the same pages against the built `v2/obs.js` (rebuild it first; the build script lives in the untracked `dev/` folder).

@@ -52,6 +52,18 @@ test("essay box with links, a settings dropdown and Back/Next gets the full solv
   noErrors(p);
 });
 
+test("essay box next to a toolbar-ish row of buttons still gets the full solve", async () => {
+  const p = await load(`
+    <div class="q"><p>Describe the water cycle in your own words.</p>
+      <div class="tools"><button>Bold</button><button>Italic</button><button>Underline</button></div>
+      <textarea></textarea></div>`, { reply: () => "ANSWER: cycle\nTYPE: Water evaporates...\nSTEP: one" });
+  await p.press("S");
+  assert.strictEqual(p.calls.length, 1);
+  assert.strictEqual(p.last().mode, "solve");
+  assert.deepStrictEqual(p.marked(), []);
+  noErrors(p);
+});
+
 // ── 3. custom div dropdown ─────────────────────────────────
 test("role=combobox dropdown: Alt+T picks the option instead of throwing", async () => {
   const p = await load(`
@@ -137,6 +149,21 @@ test("buttons wrapped in .option containers are detected", async () => {
   has(p.last().pageText, "Mars", "Jupiter", "Venus");
   assert.deepStrictEqual(p.marked().map(text), ["Jupiter"]);
   noErrors(p);
+});
+
+test("<, >, = buttons and 'Close' as an answer are kept as options", async () => {
+  const p = await load(`
+    <p>Compare 3/4 ___ 2/3</p>
+    <div class="answers"><button>&lt;</button><button>&gt;</button><button>=</button></div>`, { reply: () => "CHOICE: B\nSTEP: 0.75 > 0.67" });
+  await p.press("S");
+  has(p.last().pageText, "A. <", "B. >", "C. =");
+  assert.deepStrictEqual(p.marked().map(text), [">"]);
+  const q = await load(`
+    <p>Which word is the opposite of open?</p>
+    <div class="answers"><button>Close</button><button>Window</button><button>Door</button><button>Wide</button></div>`, { reply: () => "CHOICE: A\nSTEP: x" });
+  await q.press("S");
+  has(q.last().pageText, "A. Close", "D. Wide");
+  noErrors(p); noErrors(q);
 });
 
 // ── 6. navbar on <body> ────────────────────────────────────
@@ -255,6 +282,18 @@ test("a single dropdown question sends its options and Alt+T fills it", async ()
   has(p.last().pageText, "Lisbon", "Madrid", "Seville");
   await p.press("T");
   assert.strictEqual(p.doc.getElementById("s").value, "Madrid");
+  noErrors(p);
+});
+
+test("a lone 'Volume' dropdown in a math question still sends its options", async () => {
+  const p = await load(`
+    <p>A cube has sides of 3 cm.</p>
+    <label>Volume of the cube: <select id="v" name="volume"><option value="">Select</option><option>9 cm³</option><option>27 cm³</option></select></label>`,
+    { reply: b => b.mode === "blanks" ? "BOX 1: 27 cm³" : "ANSWER: 27\nTYPE: 27" });
+  await p.press("S");
+  has(p.last().pageText, "9 cm³", "27 cm³");
+  await p.press("T");
+  assert.strictEqual(p.doc.getElementById("v").value, "27 cm³");
   noErrors(p);
 });
 

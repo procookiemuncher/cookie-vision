@@ -763,10 +763,11 @@ Be precise.`;
   }
 
   // Page controls, never answer options
-  const NAV_WORDS = /^(back|next|prev(ious)?|continue|submit|check( (my )?answers?)?|skip|save|cancel|close|done|finish|start|restart|retry|try again|hint|reset|clear|help|menu|home|log ?out|sign ?out|go back|go on|ok)\b|^[<>«»‹›←→]+$/i;
+  // only words that are never an answer: "close", "start", "<" and ">" can all be real options
+  const NAV_WORDS = /^(back|next|prev(ious)?|continue|submit|skip|check( (my )?answers?)?|try again|hint|go back)\b|^[«»‹›←→]+$/i;
   const isNavControl = el => {
     const t = cleanText(el);
-    return t.length <= 25 && NAV_WORDS.test(t.replace(/^[\s<«‹←]+|[\s>»›→]+$/g, "") || t);
+    return t.length <= 25 && NAV_WORDS.test(t.replace(/^[\s«‹←]+|[\s»›→]+$/g, "") || t);
   };
   // a real link to another page (as opposed to href="#" / javascript: buttons)
   const isNavLink = el => tagOf(el) === "A" && /^(?!#|javascript:)\S/i.test(el.getAttribute("href") || "");
@@ -1085,7 +1086,8 @@ Be precise.`;
   }
 
   // font size / language / sort-by dropdowns are page settings, not questions
-  const SETTINGS_WORDS = /\b(font|text ?size|zoom|dark ?mode|language|locale|sort( by)?|per ?page|settings?|preferences?|playback|speed|volume|accessibility)\b/i;
+  // UI words only: "volume", "speed" or "sort" can be the question itself
+  const SETTINGS_WORDS = /\b(font|text ?size|zoom|dark ?mode|per ?page|settings?|preferences?|playback|accessibility)\b/i;
   function isSettingsControl(el) {
     if (tagOf(el) !== "SELECT" && el.getAttribute("role") !== "combobox") return false;
     if (el.closest('[class*="setting" i],[id*="setting" i],[class*="preference" i]')) return true;
@@ -1429,7 +1431,8 @@ Be precise.`;
     // Drop boxes that live inside a detected choice group (e.g. "Other" input inside radio group)
     const boxes = allBoxes.filter(b => !groups.some(g => g.some(el => el.contains(b))));
     // one essay box next to a loose row of buttons: the buttons are page furniture, give the essay the full solve
-    if (boxes.length === 1 && isLongForm(boxes[0]) && /Siblings|Buttons/.test(groups.strategy || "")) groups = [];
+    const essayOnly = boxes.length === 1 && isLongForm(boxes[0]) && /Siblings|Buttons/.test(groups.strategy || "");
+    if (essayOnly) groups = [];
     console.log("[ss] detected:", boxes.length, "boxes,", groups.length, "choice groups");
 
     // a lone dropdown goes through the fill-in path so the model sees its options and Alt+T can pick one
@@ -1486,7 +1489,7 @@ Be precise.`;
       }
     }
 
-    const choices = groups.length === 1
+    const choices = essayOnly ? null : groups.length === 1
       ? groups[0].map((el, i) => ({ el, letter: String.fromCharCode(65 + i), text: cleanText(el).replace(/^\(?[A-Ha-h][.):]\s*/, "") }))
       : findChoiceGroup();
     if (!choices) console.log("[ss] no multiple choice group found");
