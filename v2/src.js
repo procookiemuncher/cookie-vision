@@ -596,6 +596,15 @@ CHOICE: [letter only]
 STEP: [one-line reason]
 Be precise.`;
 
+  // "A, C" / "A and C" / "(A) (C)" -> ["A","C"]. Only the leading run of capital letters counts,
+  // so the prose after it ("B (e.g. a prime)") can't add stray picks.
+  function parseLetterList(reply) {
+    const out = [], re = /[\s,;&]*(?:and\s+)?\(?([A-H])\)?(?=[\s,;.:&)]|$)/y;
+    re.lastIndex = 0;
+    for (let m; (m = re.exec(reply));) out.push(m[1]);
+    return [...new Set(out)];
+  }
+
   // Walks open shadow roots and same-origin iframes
   function deepQueryAll(selector, scope = document, out = []) {
     scope.querySelectorAll(selector).forEach(el => out.push(el));
@@ -913,7 +922,7 @@ Be precise.`;
       if (!it) continue;
       const reply = m[2].trim();
       if (it.multi) {
-        const pickedLetters = [...new Set([...reply.matchAll(/\b([A-Ha-h])\b/g)].map(x => x[1].toUpperCase()))];
+        const pickedLetters = parseLetterList(reply);
         const opts = pickedLetters.map(l => it.options.find(o => o.letter === l)).filter(Boolean);
         if (opts.length) { opts.forEach(o => picks.push(o.el)); letters[+m[1] - 1] = opts.map(o => o.letter).join(","); }
       } else {
@@ -1008,7 +1017,7 @@ Be precise.`;
     const choiceLine = (raw.match(/CHOICE:\s*(.+)/) || raw.match(/ANSWER:\s*(.+)/))?.[1] || "";
     let picked = [];
     if (multi) {
-      const pickedLetters = [...new Set([...choiceLine.matchAll(/\b([A-Ha-h])\b/g)].map(x => x[1].toUpperCase()))];
+      const pickedLetters = parseLetterList(choiceLine);
       picked = pickedLetters.map(l => choices.find(c => c.letter === l)).filter(Boolean);
     } else {
       const letter = choiceLine.match(/^\(?([A-Ha-h])\b/)?.[1]?.toUpperCase();
@@ -1239,7 +1248,7 @@ Be precise.`;
       const reply = m[2].trim();
       if (it.kind === "choice") {
         if (it.multi) {
-          const pickedLetters = [...new Set([...reply.matchAll(/\b([A-Ha-h])\b/g)].map(x => x[1].toUpperCase()))];
+          const pickedLetters = parseLetterList(reply);
           const opts = pickedLetters.map(l => it.options.find(o => o.letter === l)).filter(Boolean);
           if (opts.length) { opts.forEach(o => picks.push(o.el)); summary[idx] = opts.map(o => o.letter).join(","); }
         } else {
