@@ -337,24 +337,76 @@ STEP: [reasoning 2]`
   // Toolbars, menus and nav bars are noise; the question is never in them
   const CHROME_SELECTOR = 'nav,header,footer,aside,[role="toolbar"],[role="navigation"],[role="banner"],[role="menu"],[role="menubar"],[role="contentinfo"],[class*="toolbar" i],[class*="navbar" i]';
 
+  const SKIP_TEXT_TAGS = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "TEXTAREA", "SELECT"]);
+  const BLOCK_TEXT_TAGS = new Set(["H1", "H2", "H3", "H4", "H5", "H6", "P", "LI", "TD", "TH", "LABEL", "PRE", "CODE", "BLOCKQUOTE", "DT", "DD", "CAPTION", "LEGEND", "BUTTON"]);
+
+  function extractAccessibleText(el) {
+    const math = el.tagName === "MATH" ? el : el.querySelector?.(".katex-mathml math, mjx-assistive-mml math, math");
+    if (math) {
+      const mt = (math.textContent || "").trim().replace(/\s+/g, " ");
+      if (mt) return mt;
+    }
+    const raw = (el.innerText || el.textContent || "").trim().replace(/\s+/g, " ");
+    if (raw) return raw;
+    const alt = el.getAttribute?.("aria-label") || el.querySelector?.("img[alt]")?.getAttribute("alt") || "";
+    return alt.trim().replace(/\s+/g, " ");
+  }
+
   function getPageText() {
     const sel = window.getSelection?.()?.toString().trim();
     if (sel && sel.length >= 20) return sel.slice(0, 8000);
     shownPass++;
-    const tags = ["h1","h2","h3","h4","p","li","td","th","label","span","div","pre","code"];
     const collect = onlyShown => {
       const seen = new Set(), onscreen = [], offscreen = [];
-      tags.forEach(tag => {
-        deepQueryAll(tag).forEach(el => {
-          if (root.contains(el) || el.closest(CHROME_SELECTOR) || !el.getClientRects().length) return;
-          if (onlyShown && !isShown(el)) return;
-          const t = el.innerText?.trim().replace(/\s+/g, " ");
-          if (!t || t.length <= 8 || seen.has(t)) return;
-          seen.add(t);
-          // what the tutor can see goes first so a long page can't push the question out
-          (viewportArea(el) > 0 ? onscreen : offscreen).push(t);
-        });
-      });
+      const pushText = (el, t) => {
+        if (!t || t.length <= 2 || seen.has(t)) return;
+        seen.add(t);
+        // what the tutor can see goes first so a long page can't push the question out
+        (viewportArea(el) > 0 ? onscreen : offscreen).push(t);
+      };
+      const walk = node => {
+        if (!node || root.contains(node)) return;
+        if (node.nodeType === 1) {
+          const tag = node.tagName;
+          if (SKIP_TEXT_TAGS.has(tag) || node.closest?.(CHROME_SELECTOR)) return;
+          if (tag === "SVG") {
+            const label = node.getAttribute("aria-label") || node.querySelector("title")?.textContent || "";
+            if (label.trim()) pushText(node, label.trim());
+            return;
+          }
+          if (tag === "IMG") {
+            const alt = (node.getAttribute("alt") || "").trim();
+            if (alt && (!onlyShown || isShown(node))) pushText(node, alt);
+            return;
+          }
+          if (tag === "IFRAME") {
+            try { if (node.contentDocument?.body) walk(node.contentDocument.body); } catch (_) {}
+            return;
+          }
+          if (!node.getClientRects?.().length) return;
+          if (onlyShown && !isShown(node)) return;
+          if (node.shadowRoot) {
+            [...node.shadowRoot.childNodes].forEach(walk);
+            return;
+          }
+          const hasBlockChild = [...node.children].some(c =>
+            BLOCK_TEXT_TAGS.has(c.tagName) || ["DIV", "SECTION", "ARTICLE", "MAIN", "FORM", "FIELDSET", "UL", "OL", "TABLE", "TBODY", "TR"].includes(c.tagName)
+          );
+          if (BLOCK_TEXT_TAGS.has(tag) || !hasBlockChild) {
+            pushText(node, extractAccessibleText(node));
+            return;
+          }
+          for (const child of node.childNodes) {
+            if (child.nodeType === 3) {
+              const dt = child.nodeValue.trim().replace(/\s+/g, " ");
+              if (dt.length > 2) pushText(node, dt);
+            } else {
+              walk(child);
+            }
+          }
+        }
+      };
+      if (document.body) walk(document.body);
       return [...onscreen, ...offscreen];
     };
     // stacked questions: only what's actually on top. A page-wide invisible overlay would hide
@@ -439,7 +491,7 @@ STEP: [reasoning 2]`
   }
 
   // ── Worker API ────────────────────────────────────────────
-  async function solveWithWorker(pageText, promptOverride, snapshotImages = []) {
+  async function solveWithWorker(pageText, promptOverride, snapshotImages = [], multi = false) {
     const images = [...snapshotImages, ...await getPageImages()].slice(-MAX_TOTAL_IMAGES);
     const subject = detectSubject(pageText);
     const prompt = promptOverride || promptsConfig[subject];
@@ -448,7 +500,7 @@ STEP: [reasoning 2]`
       const res = await fetch(`${WORKER_URL}/solve`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ pageText, subject, prompt, images, mode: promptOverride === mcqPrompt ? "choice" : promptOverride === blanksPrompt ? "blanks" : "solve" })
+        body: JSON.stringify({ pageText, subject, prompt, images, multi, mode: promptOverride === mcqPrompt ? "choice" : promptOverride === blanksPrompt ? "blanks" : "solve" })
       });
 
       if (!res.ok) {
@@ -518,7 +570,11 @@ Be precise.`;
     return out;
   }
 
-  const cleanText = el => (el.innerText || el.textContent || "").trim().replace(/\s+/g, " ");
+  const cleanText = el => {
+    const t = (el.innerText || el.textContent || "").trim().replace(/\s+/g, " ");
+    if (t) return t;
+    return (el.getAttribute?.("aria-label") || el.querySelector?.("img[alt]")?.getAttribute("alt") || "").trim().replace(/\s+/g, " ");
+  };
 
   // ── Real visibility ───────────────────────────────────────
   // Some sites stack every question on top of each other, so "inside the viewport" isn't enough:
@@ -552,12 +608,22 @@ Be precise.`;
     if (!win || !styleShown(el)) return false;
     const r = el.getBoundingClientRect();
     if (!r.width || !r.height) return false;
-    const x = r.left + r.width / 2, y = r.top + r.height / 2;
-    if (x < 0 || y < 0 || x >= win.innerWidth || y >= win.innerHeight) return true; // can't hit-test off screen
-    let hit = null;
-    try { hit = topElementAt(el, x, y); } catch (_) {}
-    if (!hit) return true;
-    return hit === el || el.contains(hit) || hit.contains(el);
+    const pts = [
+      [r.left + r.width * 0.5, r.top + r.height * 0.5],
+      [r.left + r.width * 0.2, r.top + r.height * 0.5],
+      [r.left + r.width * 0.8, r.top + r.height * 0.5],
+      [r.left + r.width * 0.5, r.top + r.height * 0.2],
+      [r.left + r.width * 0.5, r.top + r.height * 0.8],
+    ].filter(([x, y]) => x >= 0 && y >= 0 && x < win.innerWidth && y < win.innerHeight);
+    if (!pts.length) return true; // can't hit-test off screen
+    const labels = el.labels ? [...el.labels] : [];
+    for (const [x, y] of pts) {
+      let hit = null;
+      try { hit = topElementAt(el, x, y); } catch (_) {}
+      if (!hit || hit === el || el.contains(hit) || hit.contains(el)) return true;
+      if (labels.some(l => l === hit || l.contains(hit))) return true;
+    }
+    return false;
   }
 
   // cached per pass (a pass = one Alt+S / Alt+P / Alt+T press) so big pages stay fast
@@ -592,9 +658,8 @@ Be precise.`;
 
   // The clickable row that holds an input / role element
   function optionElementFor(input, siblings) {
-    if (!(input instanceof HTMLInputElement)) return input;
     const label = input.labels?.[0] || input.closest("label");
-    if (label) return label;
+    if (label && !siblings.some(s => s !== input && label.contains(s))) return label;
     let el = input;
     for (let i = 0; i < 4 && el.parentElement; i++) {
       const p = el.parentElement;
@@ -604,9 +669,18 @@ Be precise.`;
     return el;
   }
 
+  function isMultiChoice(els) {
+    return els.some(e =>
+      e.matches?.('input[type="checkbox"],[role="checkbox"]')
+      || e.querySelector?.('input[type="checkbox"],[role="checkbox"]')
+      || e.closest?.('[aria-multiselectable="true"]')
+    );
+  }
+
   // Strategy 1: radio / checkbox inputs and ARIA roles
   function groupsFromInputs() {
-    const inputs = deepQueryAll('input[type="radio"],input[type="checkbox"],[role="radio"],[role="option"],[role="checkbox"]');
+    const inputs = deepQueryAll('input[type="radio"],input[type="checkbox"],[role="radio"],[role="option"],[role="checkbox"]')
+      .filter(inp => !root.contains(inp) && !inp.disabled && !inp.closest?.(CHROME_SELECTOR) && (seeAll ? rendered(inp) : isShown(inp)));
     const buckets = new Map();
     for (const inp of inputs) {
       const key = (inp.name && inp.ownerDocument.location + "#" + inp.name)
@@ -626,38 +700,82 @@ Be precise.`;
     return groups;
   }
 
-  // Strategy 2: options that start with a letter (A. / (B) / C:)
+  // Strategy 2: ARIA checked/pressed/selected or button choice groups inside a question container
+  function groupsFromAriaAndButtons() {
+    const candidates = deepQueryAll('[aria-checked],[aria-pressed],[aria-selected],button')
+      .filter(el => {
+        if (root.contains(el) || el.disabled || el.closest?.(CHROME_SELECTOR + ',[role="tablist"],[role="menu"]')) return false;
+        const t = cleanText(el);
+        return t.length > 0 && t.length <= 300 && (seeAll ? rendered(el) : isShown(el));
+      });
+    const buckets = new Map();
+    for (const el of candidates) {
+      const key = el.closest('[role="radiogroup"],[role="group"],[role="listbox"],fieldset,[class*="question" i],[class*="choice" i],[class*="option" i],[class*="answer" i]')
+        || (el.parentElement?.children.length > 1 ? el.parentElement : el.parentElement?.parentElement);
+      if (!key || key === el.ownerDocument.body) continue;
+      if (!buckets.has(key)) buckets.set(key, []);
+      buckets.get(key).push(el);
+    }
+    const groups = [];
+    for (const members of buckets.values()) {
+      if (members.length < 2 || members.length > 10) continue;
+      const els = members.map(m => optionElementFor(m, members));
+      if (new Set(els).size !== els.length) continue;
+      groups.push(els);
+    }
+    return groups;
+  }
+
+  // Strategy 3: options that start with a letter (A. / (B) / C:)
+  function letterMatchEl(el) {
+    const t = cleanText(el);
+    if (!t || t.length > 300) return null;
+    const m = t.match(/^\(?([A-Ha-h])[.):]?(\s+\S|$)/);
+    if (!m) return null;
+    // If this element is just a standalone letter badge ("A" or "(A)"), prefer its option row parent
+    if (t.length <= 3 && el.parentElement) {
+      const pt = cleanText(el.parentElement);
+      if (pt.length > t.length && pt.length <= 300 && !/\bB[.)]/.test(pt)) {
+        return { el: el.parentElement, letter: m[1].toUpperCase(), len: pt.length };
+      }
+    }
+    return { el, letter: m[1].toUpperCase(), len: t.length };
+  }
+
   function groupsFromLetters() {
     const byLetter = {};
     deepQueryAll("label,li,button,p,span,div").forEach(el => {
-      if (root.contains(el)) return;
-      const t = cleanText(el);
-      if (!t || t.length > 300 || !isShown(el)) return;
-      const m = t.match(/^\(?([A-Ha-h])[.):]?(\s+\S|$)/);
-      if (!m) return;
-      const letter = m[1].toUpperCase();
-      const best = byLetter[letter];
-      if (!best || t.length < cleanText(best).length) byLetter[letter] = el;
+      if (root.contains(el) || !isShown(el)) return;
+      const hit = letterMatchEl(el);
+      if (!hit) return;
+      const best = byLetter[hit.letter];
+      if (!best || hit.len < cleanText(best).length) byLetter[hit.letter] = hit.el;
     });
     const letters = Object.keys(byLetter).sort();
     if (letters.length < 2 || letters[0] !== "A" || letters[1] !== "B") return [];
     return [letters.map(l => byLetter[l])];
   }
 
-  // Strategy 3: a short row of similar, clickable siblings
+  // Strategy 4: a short row of similar, clickable siblings (allowing a leading prompt or nested button)
+  function isClickableChoice(el) {
+    const win = el.ownerDocument.defaultView;
+    const own = el.tagName === "BUTTON" || el.tagName === "LABEL" || el.tagName === "A"
+      || el.getAttribute("tabindex") !== null || el.getAttribute("role") === "button"
+      || win?.getComputedStyle(el).cursor === "pointer";
+    if (own) return true;
+    const inner = el.querySelector?.('button,a,label,[role="button"],[role="radio"],[role="checkbox"],[tabindex]');
+    return Boolean(inner && cleanText(inner).length > 0);
+  }
+
   function groupsFromSiblings() {
     const groups = [];
     deepQueryAll("div,ul,ol,section,fieldset").forEach(parent => {
-      if (root.contains(parent)) return;
-      const kids = [...parent.children];
+      if (root.contains(parent) || parent.closest?.(CHROME_SELECTOR + ',[role="tablist"]')) return;
+      let kids = [...parent.children].filter(k => (seeAll ? rendered(k) : viewportArea(k) > 0) && cleanText(k).length > 0);
+      if (kids.length >= 3 && !isClickableChoice(kids[0])) kids = kids.slice(1);
       if (kids.length < 2 || kids.length > 8) return;
       if (new Set(kids.map(k => k.tagName)).size !== 1) return;
-      const ok = kids.every(k => {
-        const t = cleanText(k);
-        return t.length > 0 && t.length < 200 && viewportArea(k) > 0
-          && (k.tagName === "BUTTON" || k.getAttribute("tabindex") !== null
-              || k.ownerDocument.defaultView.getComputedStyle(k).cursor === "pointer");
-      });
+      const ok = kids.every(k => cleanText(k).length < 250 && isClickableChoice(k));
       if (ok) groups.push(kids);
     });
     return groups;
@@ -674,15 +792,13 @@ Be precise.`;
     return best;
   }
 
-  // Strategy 2 variant for pages with many questions: one group per run of A/B/C… options
+  // Strategy 3 variant for pages with many questions: one group per run of A/B/C… options
   function allGroupsFromLetters() {
     const hits = [];
     deepQueryAll("label,li,button,p,span,div").forEach(el => {
       if (root.contains(el) || !isShown(el)) return;
-      const t = cleanText(el);
-      if (!t || t.length > 300) return;
-      const m = t.match(/^\(?([A-Ha-h])[.):]?(\s+\S|$)/);
-      if (m) hits.push({ el, letter: m[1].toUpperCase(), len: t.length });
+      const hit = letterMatchEl(el);
+      if (hit) hits.push(hit);
     });
     const groups = [];
     for (const a of hits.filter(h => h.letter === "A")) {
@@ -708,7 +824,7 @@ Be precise.`;
   function findAllChoiceGroups() {
     seeAll = true; shownPass++;
     try {
-      for (const strategy of [groupsFromInputs, allGroupsFromLetters, groupsFromSiblings]) {
+      for (const strategy of [groupsFromInputs, groupsFromAriaAndButtons, allGroupsFromLetters, groupsFromSiblings]) {
         let groups = [];
         try { groups = strategy().filter(g => g.length >= 2); } catch (_) {}
         if (groups.length >= 2) {
@@ -744,11 +860,12 @@ Be precise.`;
   async function runAllChoicesSolve(groups, ctx) {
     const items = groups.map(els => ({
       els,
+      multi: isMultiChoice(els),
       options: els.map((el, i) => ({ el, letter: String.fromCharCode(65 + i), text: cleanText(el).replace(/^\(?[A-Ha-h][.):]\s*/, "") })),
       context: groupContext(els, groups)
     }));
     const list = items.map((it, i) =>
-      `BOX ${i + 1} (multiple choice, reply with the option letter only. question: ${it.context} | OPTIONS: ${it.options.map(o => `${o.letter}. ${o.text.slice(0, 80)}`).join(" ; ")})`
+      `BOX ${i + 1} (${it.multi ? "select all that apply, reply with comma-separated option letters" : "multiple choice, reply with the option letter only"}. question: ${it.context} | OPTIONS: ${it.options.map(o => `${o.letter}. ${o.text.slice(0, 80)}`).join(" ; ")})`
     ).join("\n");
     const raw = await solveWithWorker(`${ctx.text}FILL-IN BOXES (top to bottom):\n${list}`, blanksPrompt, ctx.images);
     console.log("[ss] multi-choice reply:", JSON.stringify(raw.slice(0, 600)));
@@ -757,10 +874,16 @@ Be precise.`;
       const it = items[+m[1] - 1];
       if (!it) continue;
       const reply = m[2].trim();
-      const letter = reply.match(/^\(?([A-Ha-h])\b/)?.[1]?.toUpperCase();
-      const opt = it.options.find(o => o.letter === letter)
-        || it.options.find(o => o.text && reply.toLowerCase().includes(o.text.toLowerCase()));
-      if (opt) { picks.push(opt.el); letters[+m[1] - 1] = opt.letter; }
+      if (it.multi) {
+        const pickedLetters = [...new Set([...reply.matchAll(/\b([A-Ha-h])\b/g)].map(x => x[1].toUpperCase()))];
+        const opts = pickedLetters.map(l => it.options.find(o => o.letter === l)).filter(Boolean);
+        if (opts.length) { opts.forEach(o => picks.push(o.el)); letters[+m[1] - 1] = opts.map(o => o.letter).join(","); }
+      } else {
+        const letter = reply.match(/^\(?([A-Ha-h])\b/)?.[1]?.toUpperCase();
+        const opt = it.options.find(o => o.letter === letter)
+          || it.options.find(o => o.text && reply.toLowerCase().includes(o.text.toLowerCase()));
+        if (opt) { picks.push(opt.el); letters[+m[1] - 1] = opt.letter; }
+      }
     }
     if (!picks.length) return false;
     markChoices(picks);
@@ -769,7 +892,7 @@ Be precise.`;
   }
 
   function findChoiceGroup() {
-    for (const strategy of [groupsFromInputs, groupsFromLetters, groupsFromSiblings]) {
+    for (const strategy of [groupsFromInputs, groupsFromAriaAndButtons, groupsFromLetters, groupsFromSiblings]) {
       let els = null;
       try { els = pickBestGroup(strategy()); } catch (_) {}
       if (els) {
@@ -840,18 +963,27 @@ Be precise.`;
   const markChoice = el => markChoices([el]);
 
   async function runChoiceSolve(choices, pageText, snapshotImages) {
+    const multi = isMultiChoice(choices.map(c => c.el));
     const optionList = choices.map(c => `${c.letter}. ${c.text}`).join("\n");
-    const raw = await solveWithWorker(`${pageText}\n\nOPTIONS:\n${optionList}`, mcqPrompt, snapshotImages);
-    console.log("[ss] options", choices.map(c => c.letter + ": " + c.text), "reply", raw);
-    const letter = (raw.match(/CHOICE:\s*\(?([A-Ha-h])\b/) || raw.match(/ANSWER:\s*\(?([A-Ha-h])\b/))?.[1]?.toUpperCase();
-    const answerText = raw.match(/ANSWER:\s*(.+)/)?.[1]?.toLowerCase();
-    const picked = choices.find(c => c.letter === letter)
-      || (answerText && choices.find(c => c.text && answerText.includes(c.text.toLowerCase())));
-    if (!picked) return false;
-    markChoice(picked.el);
+    const raw = await solveWithWorker(`${pageText}\n\nOPTIONS:\n${optionList}`, mcqPrompt, snapshotImages, multi);
+    console.log("[ss] options", choices.map(c => c.letter + ": " + c.text), "multi:", multi, "reply", raw);
+    const choiceLine = (raw.match(/CHOICE:\s*(.+)/) || raw.match(/ANSWER:\s*(.+)/))?.[1] || "";
+    let picked = [];
+    if (multi) {
+      const pickedLetters = [...new Set([...choiceLine.matchAll(/\b([A-Ha-h])\b/g)].map(x => x[1].toUpperCase()))];
+      picked = pickedLetters.map(l => choices.find(c => c.letter === l)).filter(Boolean);
+    } else {
+      const letter = choiceLine.match(/^\(?([A-Ha-h])\b/)?.[1]?.toUpperCase();
+      const answerText = raw.match(/ANSWER:\s*(.+)/)?.[1]?.toLowerCase();
+      const single = choices.find(c => c.letter === letter)
+        || (answerText && choices.find(c => c.text && answerText.includes(c.text.toLowerCase())));
+      if (single) picked = [single];
+    }
+    if (!picked.length) return false;
+    markChoices(picked.map(p => p.el));
     // the reason stays hidden until Alt+H
     steps = [
-      `<span style="font-size:8px;color:rgba(0,0,0,0.35);display:block;text-align:right;letter-spacing:0.08em;font-family:monospace">ans</span>${picked.letter}`,
+      `<span style="font-size:8px;color:rgba(0,0,0,0.35);display:block;text-align:right;letter-spacing:0.08em;font-family:monospace">ans</span>${picked.map(p => p.letter).join(", ")}`,
       ...parseResponse(raw).steps.map(mathHtml)
     ];
     return true;
