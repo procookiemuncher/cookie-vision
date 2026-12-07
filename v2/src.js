@@ -900,7 +900,7 @@ Be precise.`;
         if (groups.length >= minGroups) {
           console.log("[ss] strategy", strategy.name, groups.length, "questions");
           groups.sort((a, b) => domOrderSort(a[0], b[0]));
-          groups.strategy = strategy.name;
+          groups.strategy = strategy; // a reference: the build mangles function names
           return groups;
         }
       }
@@ -1431,7 +1431,7 @@ Be precise.`;
     // Drop boxes that live inside a detected choice group (e.g. "Other" input inside radio group)
     const boxes = allBoxes.filter(b => !groups.some(g => g.some(el => el.contains(b))));
     // one essay box next to a loose row of buttons: the buttons are page furniture, give the essay the full solve
-    const essayOnly = boxes.length === 1 && isLongForm(boxes[0]) && /Siblings|Buttons/.test(groups.strategy || "");
+    const essayOnly = boxes.length === 1 && isLongForm(boxes[0]) && [groupsFromSiblings, groupsFromAriaAndButtons].includes(groups.strategy);
     if (essayOnly) groups = [];
     console.log("[ss] detected:", boxes.length, "boxes,", groups.length, "choice groups");
 
