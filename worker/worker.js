@@ -131,6 +131,7 @@ FORMAT:
 - If page text is pure unreadable gibberish with no recognizable words or math, respond with:
   "ANSWER: Could not read page clearly."
 - Use LaTeX math notation for ALL equations, wrapped in $...$
+- Write every fraction as \\frac{a}{b} (never a/b), roots as \\sqrt{x}, powers as x^{n}
 - Format EVERY response EXACTLY like this (each on its own line, nothing else):
 
 ANSWER: [final answer]
@@ -150,19 +151,23 @@ STEP: [rounded answer]
 PAGE TEXT:
 ${pageText}`;
 
-    // multiple choice only needs the letter(s), so skip the long worked solution
+    // multiple choice: the letter(s) first, then the worked steps for Alt+H
     const choicePrompt = multi
       ? `You are an expert tutor. Pick ALL correct options from OPTIONS for the select-all-that-apply question below.${imageParts.length ? " Attached images are part of the question." : ""}
-Reply with exactly two lines and nothing else:
+Reply with these lines and nothing else:
 CHOICE: [comma-separated letters only, e.g. A, C]
-STEP: [one-line reason]
+STEP: [work / reason]
+- For math, show the work as 2-6 STEP lines: each STEP is one equation in LaTeX wrapped in $...$ (fractions as \\frac{a}{b}), one small change from the previous step, ending at the chosen option's value
+- For non-math questions, 1-3 STEP lines, each one short sentence
 
 PAGE TEXT:
 ${pageText}`
       : `You are an expert tutor. Pick the single correct option from OPTIONS for the question below.${imageParts.length ? " Attached images are part of the question." : ""}
-Reply with exactly two lines and nothing else:
+Reply with these lines and nothing else:
 CHOICE: [letter only]
-STEP: [one-line reason]
+STEP: [work / reason]
+- For math, show the work as 2-6 STEP lines: each STEP is one equation in LaTeX wrapped in $...$ (fractions as \\frac{a}{b}), one small change from the previous step, ending at the chosen option's value
+- For non-math questions, 1-3 STEP lines, each one short sentence
 
 PAGE TEXT:
 ${pageText}`;
