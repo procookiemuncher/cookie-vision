@@ -23,14 +23,18 @@
   if (document.getElementById(WIDGET_ID)) return;
 
   // ── Load MathJax ─────────────────────────────────────────
+  // only \( \) : mathHtml() rewrites everything to that, so a stray price like $5 is left alone
+  let mathBlocked = () => {};
+  const mathBlockedPromise = new Promise(r => { mathBlocked = r; });
   if (!window.MathJax) {
     window.MathJax = {
-      tex: { inlineMath: [['$', '$'], ['\\(', '\\)']] },
+      tex: { inlineMath: [['\\(', '\\)']] },
       options: { skipHtmlTags: ['script','noscript','style','textarea','pre'] }
     };
     const mj = document.createElement("script");
     mj.src = "https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-chtml.js";
     mj.async = true;
+    mj.onerror = () => { console.log("[ss] mathjax blocked, showing plain text math"); mathBlocked(); };
     document.head.appendChild(mj);
   }
 
@@ -225,20 +229,81 @@ STEP: [reasoning 2]`
     hide();
   }
 
+  // ── Math text ─────────────────────────────────────────────
+  // $$x$$, \[x\], \(x\), $x$ (but not "$5 and $10")
+  const MATH_RE = /\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]|\\\(([\s\S]+?)\\\)|(?<!\\)\$(?!\s)((?:\\.|[^$\\])+?)(?<!\s)\$(?!\d)/g;
+  const BARE_LATEX_RE = /\\[a-zA-Z]+|[\w)\]}]\^[\w{(\\-]|_\{/;
+
+  function splitMath(text) {
+    const parts = [];
+    let last = 0;
+    for (const m of text.matchAll(MATH_RE)) {
+      if (m.index > last) parts.push({ math: false, s: text.slice(last, m.index) });
+      parts.push({ math: true, s: m[1] ?? m[2] ?? m[3] ?? m[4] });
+      last = m.index + m[0].length;
+    }
+    if (last < text.length) parts.push({ math: false, s: text.slice(last) });
+    return parts;
+  }
+
+  const escapeHtml = t => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+  // model text -> HTML that is safe to insert, with all math in \( \)
+  function mathHtml(text) {
+    let parts = splitMath(text);
+    if (!parts.some(p => p.math) && BARE_LATEX_RE.test(text)) {
+      // no delimiters at all: typeset it if it's pure math, otherwise just tidy it up (math mode eats spaces)
+      const bare = text.replace(/(?<!\\)\$/g, "");
+      const words = bare.replace(/\\text\{[^{}]*\}|\\[a-zA-Z]+/g, "");
+      parts = /[a-zA-Z]{3,}/.test(words) ? [{ math: false, s: plainAnswer(bare) }] : [{ math: true, s: bare }];
+    }
+    return parts.map(p => p.math ? `\\(${escapeHtml(p.s)}\\)` : escapeHtml(p.s.replace(/\\\$/g, "$"))).join("");
+  }
+
   // ── Render step ───────────────────────────────────────────
+  // resolves once MathJax can typeset, or once it clearly never will (CSP, MathJax v2 on the page)
+  const mathJaxSettled = new Promise(resolve => {
+    const started = Date.now();
+    const check = () => {
+      if (window.MathJax?.typesetPromise) resolve(window.MathJax.startup?.promise);
+      else if (Date.now() - started > 5000) resolve();
+      else setTimeout(check, 100);
+    };
+    check();
+    mathBlockedPromise.then(resolve);
+  });
+
+  function showPlainMath() {
+    const walker = document.createTreeWalker(elStep, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) {
+      const node = walker.currentNode;
+      if (node.nodeValue.includes("\\(")) node.nodeValue = plainAnswer(node.nodeValue);
+    }
+  }
+
+  let typesetQueue = Promise.resolve(); // one typeset at a time, rapid Alt+N would overlap them
+
   async function renderStep() {
     if (!steps.length) return;
+    window.MathJax?.typesetClear?.([elStep]);
     elStep.innerHTML = steps[currentStep] || "";
     elCounter.textContent = stepsRevealed ? `${currentStep + 1}/${steps.length}` : "";
-    if (window.MathJax?.typesetPromise) {
-      await MathJax.typesetPromise([elStep]);
-    } else {
-      setTimeout(async () => {
-        if (window.MathJax?.typesetPromise) await MathJax.typesetPromise([elStep]);
-      }, 1500);
-    }
+    typesetQueue = typesetQueue.then(async () => {
+      if (!elStep.textContent.includes("\\(")) return;
+      await mathJaxSettled;
+      if (window.MathJax?.typesetPromise) await window.MathJax.typesetPromise([elStep]);
+      else showPlainMath();
+    }).catch(e => { console.log("[ss] typeset failed", e); showPlainMath(); });
+    await typesetQueue;
     clearTimeout(autoHideTimer);
     autoHideTimer = setTimeout(hide, AUTO_HIDE_MS);
+  }
+
+  function showError(e) {
+    console.log("[ss] error", e);
+    elStep.innerHTML = `<span style="color:rgba(0,0,0,0.4);font-size:11px;font-family:monospace">err: ${escapeHtml(String(e.message).slice(0, 160))}</span>`;
+    elCounter.textContent = "";
+    show();
   }
 
   // Alt+H: reveal the steps; press again to hide the whole widget (Alt+N steps forward from there)
@@ -379,29 +444,42 @@ STEP: [reasoning 2]`
     const subject = detectSubject(pageText);
     const prompt = promptOverride || promptsConfig[subject];
 
-    const res = await fetch(`${WORKER_URL}/solve`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ pageText, subject, prompt, images, mode: promptOverride === mcqPrompt ? "choice" : promptOverride === blanksPrompt ? "blanks" : "solve" })
-    });
+    try {
+      const res = await fetch(`${WORKER_URL}/solve`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pageText, subject, prompt, images, mode: promptOverride === mcqPrompt ? "choice" : promptOverride === blanksPrompt ? "blanks" : "solve" })
+      });
 
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err?.error || `HTTP ${res.status}`);
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err?.error || `HTTP ${res.status}`);
+      }
+
+      const data = await res.json();
+      if (data.error) throw new Error(data.error);
+      return data.result;
+    } catch (e) {
+      e.fromWorker = true;
+      throw e;
     }
-
-    const data = await res.json();
-    if (data.error) throw new Error(data.error);
-    return data.result;
   }
 
   // ── Parse response ────────────────────────────────────────
+  const LATEX_SYMBOLS = { le: "<=", leq: "<=", ge: ">=", geq: ">=", ne: "!=", neq: "!=", lt: "<", gt: ">", pm: "+/-", approx: "~", infty: "infinity", cdot: "*", times: "*", div: "/", pi: "pi" };
+
+  // brackets only where flattening a fraction would change its meaning
+  const group = x => /^-?(\\[a-zA-Z]+|[\w.]+)$|^sqrt\([^()]*\)$/.test(x) ? x : `(${x})`;
+
   function plainAnswer(a) {
-    let t = a.replace(/\$/g, "")
-      .replace(/\\(?:d|t)?frac\{([^{}]*)\}\{([^{}]*)\}/g, "$1/$2")
-      .replace(/\\sqrt\{([^{}]*)\}/g, "sqrt($1)")
-      .replace(/\\(?:cdot|times)/g, "*").replace(/\\pi/g, "pi")
-      .replace(/\\[a-zA-Z]+/g, "").replace(/[{}]/g, "").replace(/\s+/g, " ").trim();
+    let t = splitMath(a).map(p => p.s).join("").replace(/\\\$/g, "$"), before;
+    do { // innermost first, so nested fractions and roots unwind
+      before = t;
+      t = t.replace(/\\(?:d|t)?frac\{([^{}]*)\}\{([^{}]*)\}/g, (_, top, bottom) => `${group(top)}/${group(bottom)}`)
+        .replace(/\\sqrt\{([^{}]*)\}/g, "sqrt($1)");
+    } while (t !== before);
+    t = t.replace(/\\([a-zA-Z]+)/g, (_, cmd) => LATEX_SYMBOLS[cmd] || "")
+      .replace(/\\[,;:! ]/g, " ").replace(/[{}]/g, "").replace(/\s+/g, " ").trim();
     return t.length > 4000 ? t.slice(0, 4000) : t;
   }
 
@@ -774,7 +852,7 @@ Be precise.`;
     // the reason stays hidden until Alt+H
     steps = [
       `<span style="font-size:8px;color:rgba(0,0,0,0.35);display:block;text-align:right;letter-spacing:0.08em;font-family:monospace">ans</span>${picked.letter}`,
-      ...parseResponse(raw).steps
+      ...parseResponse(raw).steps.map(mathHtml)
     ];
     return true;
   }
@@ -987,12 +1065,18 @@ Be precise.`;
           autoHideTimer = setTimeout(hide, AUTO_HIDE_MS);
           return;
         }
-      } catch (e) { console.log("[ss] blanks failed", e); }
+      } catch (e) {
+        if (e.fromWorker) return showError(e);
+        console.log("[ss] blanks failed", e);
+      }
     }
     const groups = findAllChoiceGroups();
     if (groups.length >= 2) {
       try { if (await runAllChoicesSolve(groups, ctx)) return; }
-      catch (e) { console.log("[ss] multi-choice failed", e); }
+      catch (e) {
+        if (e.fromWorker) return showError(e);
+        console.log("[ss] multi-choice failed", e);
+      }
     }
     const choices = findChoiceGroup();
     if (!choices) console.log("[ss] no multiple choice group found");
@@ -1000,7 +1084,10 @@ Be precise.`;
       try {
         const pageText = ctx.text + getPageText();
         if (await runChoiceSolve(choices, pageText, ctx.images)) return;
-      } catch (e) { console.log("[ss] mcq failed", e); }
+      } catch (e) {
+        if (e.fromWorker) return showError(e);
+        console.log("[ss] mcq failed", e);
+      }
     }
     // stays hidden while solving; Alt+H reveals the answer
     elStep.style.color = "rgba(0,0,0,1)";
@@ -1026,8 +1113,8 @@ Be precise.`;
         return;
       }
       steps = [
-        `<span style="font-size:8px;color:rgba(0,0,0,0.35);display:block;text-align:right;letter-spacing:0.08em;font-family:monospace">ans</span>$${parsed.answer}$`,
-        ...parsed.steps
+        `<span style="font-size:8px;color:rgba(0,0,0,0.35);display:block;text-align:right;letter-spacing:0.08em;font-family:monospace">ans</span>${mathHtml(parsed.answer)}`,
+        ...parsed.steps.map(mathHtml)
       ];
       typeAnswer = parsed.type;
       lastAnswer = plainAnswer(parsed.answer);
@@ -1037,9 +1124,7 @@ Be precise.`;
       clearTimeout(autoHideTimer);
       autoHideTimer = setTimeout(hide, AUTO_HIDE_MS);
     } catch (e) {
-      elStep.innerHTML = `<span style="color:rgba(0,0,0,0.4);font-size:11px;font-family:monospace">err: ${e.message.slice(0, 40)}</span>`;
-      elCounter.textContent = "";
-      show();
+      showError(e);
     }
   }
 
