@@ -336,6 +336,45 @@ test("the access key from the bookmarklet's script URL is sent to the worker", a
   noErrors(p);
 });
 
+// ── math in the widget ─────────────────────────────────────
+const stepHtml = p => p.doc.getElementById("__ss_step__").innerHTML;
+
+test("answer and steps draw fractions as real stacked fractions (MathML), no CDN needed", async () => {
+  const p = await load(`<p>What is 1/2 + 1/4? Show the work.</p>`, {
+    reply: () => "ANSWER: $\\frac{3}{4}$\nTYPE: 3/4\nSTEP: $\\frac{1}{2} + \\frac{1}{4}$\nSTEP: $\\frac{2}{4} + \\frac{1}{4}$\nSTEP: x = 3/4\nSTEP: Divide 3/4 by 1 at 60 km/h on 1/2/2024",
+  });
+  await p.press("S");
+  assert.strictEqual(p.doc.querySelector('script[src*="mathjax"]'), null, "mathjax shouldn't load when temml is bundled");
+  has(stepHtml(p), "<math", "<mfrac>");
+  lacks(stepHtml(p), "\\(", "3/4");
+  await p.press("H"); // reveal steps
+  has(stepHtml(p), "<mfrac>");
+  await p.press("N"); await p.press("N");
+  has(stepHtml(p), "<mfrac>"); // bare "x = 3/4" from the model
+  await p.press("N");
+  has(stepHtml(p), "<mfrac>", "km/h", "1/2/2024"); // number fraction in words drawn, units and dates left alone
+  noErrors(p);
+});
+
+test("multiple choice keeps the model's worked steps for Alt+H", async () => {
+  const p = await load(`
+    <p>What is 1/2 + 1/4?</p>
+    <label><input type="radio" name="f">1/6</label><label><input type="radio" name="f">3/4</label><label><input type="radio" name="f">2/6</label>`,
+    { reply: () => "CHOICE: B\nSTEP: $\\frac{1}{2} = \\frac{2}{4}$\nSTEP: $\\frac{2}{4} + \\frac{1}{4} = \\frac{3}{4}$" });
+  await p.press("S");
+  await p.press("H");
+  has(stepHtml(p), "<mfrac>");
+  assert.strictEqual(p.doc.getElementById("__ss_counter__").textContent, "2/3");
+  noErrors(p);
+});
+
+test("LaTeX the renderer can't parse falls back to readable text", async () => {
+  const p = await load(`<p>What is 12 times 12? Show your work.</p>`, { reply: () => "ANSWER: $\\frac{1}{$\nTYPE: x\nSTEP: x" });
+  await p.press("S");
+  assert.ok(stepHtml(p).length > 0);
+  noErrors(p);
+});
+
 (async () => {
   const only = process.argv.slice(2).filter(a => !a.startsWith("--")).join(" ");
   const all = [...tests, ...workerTests];

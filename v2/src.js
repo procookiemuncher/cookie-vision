@@ -34,11 +34,15 @@
     return "";
   })();
 
-  // ── Load MathJax ─────────────────────────────────────────
+  // ── Math rendering ───────────────────────────────────────
+  // Temml is bundled into obs.js by the build and turns LaTeX into MathML, which Chrome draws natively:
+  // real stacked fractions, roots and exponents, nothing to download, so a site's CSP or its own old
+  // MathJax can't break it. MathJax from the CDN is only the fallback when Temml isn't there (raw src.js).
+  const TEMML = typeof temml !== "undefined" ? temml : window.temml;
   // only \( \) : mathHtml() rewrites everything to that, so a stray price like $5 is left alone
   let mathBlocked = () => {};
   const mathBlockedPromise = new Promise(r => { mathBlocked = r; });
-  if (!window.MathJax) {
+  if (!TEMML && !window.MathJax) {
     window.MathJax = {
       tex: { inlineMath: [['\\(', '\\)']] },
       options: { skipHtmlTags: ['script','noscript','style','textarea','pre'] }
@@ -159,6 +163,11 @@ STEP: [reasoning 2]`
       font-family: Georgia, serif !important;
       color: rgba(0,0,0,1) !important;
     }
+    #__ss_step__ math {
+      font-size: 1.3em !important;
+      color: rgba(0,0,0,1) !important;
+      margin: 0 2px !important;
+    }
     #__ss_step__ mjx-container {
       display: inline !important;
       margin: 0 2px !important;
@@ -261,16 +270,72 @@ STEP: [reasoning 2]`
 
   const escapeHtml = t => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
-  // model text -> HTML that is safe to insert, with all math in \( \)
+  // 3/4 -> \frac{3}{4} so it draws as a stacked fraction (numbers, single letters and (groups) only;
+  // "km/h" or a date like 1/2/2024 is left alone)
+  const FRAC_PART = String.raw`(?:\d+(?:\.\d+)?|[a-zA-Z]|\([^()]+\))`;
+  const SLASH_FRAC_RE = new RegExp(String.raw`(?<![\w./)\\])(${FRAC_PART})\s*/\s*(${FRAC_PART})(?![\w./(])`, "g");
+  const unwrap = t => /^\(.*\)$/.test(t) ? t.slice(1, -1) : t;
+  const slashToFrac = tex => tex.replace(SLASH_FRAC_RE, (_, a, b) => `\\frac{${unwrap(a)}}{${unwrap(b)}}`);
+
+  // "a=b=c" -> ["a", "=b", "=c"], only at the top level (not inside {}, (), [] or \left…\right)
+  function splitAtEquals(tex) {
+    const pieces = [];
+    let depth = 0, start = 0;
+    for (let i = 0; i < tex.length; i++) {
+      const c = tex[i];
+      if (c === "\\") {
+        const cmd = tex.slice(i).match(/^\\([a-zA-Z]+|.)/)?.[1] || "";
+        if (cmd === "left") depth++;
+        else if (cmd === "right") depth--;
+        i += cmd.length;
+        continue;
+      }
+      if (c === "{" || c === "(" || c === "[") depth++;
+      else if (c === "}" || c === ")" || c === "]") depth--;
+      else if (c === "=" && depth === 0 && i > start) { pieces.push(tex.slice(start, i)); start = i; }
+    }
+    pieces.push(tex.slice(start));
+    return pieces.filter(p => p.trim());
+  }
+
+  // one formula -> MathML (Temml) or \( \) for MathJax; plain text if the LaTeX won't parse
+  function mathPart(tex) {
+    if (!TEMML) return `\\(${escapeHtml(tex)}\\)`;
+    try {
+      // a long chain "a = b = c" is drawn as separate pieces so the widget can wrap it at each "="
+      // (a browser never line-breaks inside one <math>); \displaystyle keeps fractions full size
+      return splitAtEquals(slashToFrac(tex))
+        .map((piece, i) => TEMML.renderToString(`\\displaystyle ${i ? "{}" : ""}${piece}`, { throwOnError: true, annotate: true }))
+        .join("<wbr>");
+    } catch (e) {
+      console.log("[ss] temml couldn't parse", JSON.stringify(tex), e.message);
+      return escapeHtml(plainAnswer(`$${tex}$`));
+    }
+  }
+
+  // model text -> HTML that is safe to insert, with every formula rendered
   function mathHtml(text) {
     let parts = splitMath(text);
-    if (!parts.some(p => p.math) && BARE_LATEX_RE.test(text)) {
+    if (!parts.some(p => p.math) && (BARE_LATEX_RE.test(text) || SLASH_FRAC_RE.test(text))) {
+      SLASH_FRAC_RE.lastIndex = 0;
       // no delimiters at all: typeset it if it's pure math, otherwise just tidy it up (math mode eats spaces)
       const bare = text.replace(/(?<!\\)\$/g, "");
       const words = bare.replace(/\\text\{[^{}]*\}|\\[a-zA-Z]+/g, "");
       parts = /[a-zA-Z]{3,}/.test(words) ? [{ math: false, s: plainAnswer(bare) }] : [{ math: true, s: bare }];
     }
-    return parts.map(p => p.math ? `\\(${escapeHtml(p.s)}\\)` : escapeHtml(p.s.replace(/\\\$/g, "$"))).join("");
+    return parts.map(p => p.math ? mathPart(p.s) : textHtml(p.s.replace(/\\\$/g, "$"))).join("");
+  }
+
+  // plain words can still hold a number fraction ("divide 3/4 by 2"): draw just that bit as a fraction
+  const NUM_FRAC_RE = /(?<![\w./])(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)(?![\w./])/g;
+  function textHtml(t) {
+    if (!TEMML) return escapeHtml(t);
+    let out = "", last = 0;
+    for (const m of t.matchAll(NUM_FRAC_RE)) {
+      out += escapeHtml(t.slice(last, m.index)) + mathPart(`\\frac{${m[1]}}{${m[2]}}`);
+      last = m.index + m[0].length;
+    }
+    return out + escapeHtml(t.slice(last));
   }
 
   // ── Render step ───────────────────────────────────────────
