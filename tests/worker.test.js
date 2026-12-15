@@ -3,6 +3,7 @@ const assert = require("assert");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
+const { load } = require("./harness");
 
 let mod;
 async function worker() {
@@ -290,6 +291,41 @@ test("worker: image-only page (no text, a picture) is solved from the picture", 
   const unreadable = await exchange({ pageText: "", mode: "solve", images: ["javascript:alert(1)"] });
   assert.strictEqual(unreadable.status, 400);
   assert.strictEqual(unreadable.sent.length, 0, "Gemini never called");
+});
+
+// ── bookmarklet pages (jsdom, fake worker) ─────────────────
+const noErrors = p => assert.deepStrictEqual(p.errors(), []);
+
+test("page: a data table reaches the model as a Markdown table", async () => {
+  const p = await load(`
+    <p>Use the table to find the rate of change.</p>
+    <table><caption>Distance over time</caption>
+      <thead><tr><th>Time (h)</th><th>Distance (mi)</th></tr></thead>
+      <tbody><tr><td>1</td><td>60</td></tr><tr><td>2</td><td>60</td></tr><tr><td>3</td><td><input type="text" id="blank"></td></tr></tbody>
+    </table>
+    <p>Second table:</p>
+    <table><tr><th>a|b</th><th colspan="2">Results</th></tr><tr><td rowspan="2">x</td><td>1</td><td>60</td></tr><tr><td>2</td><td>7</td></tr></table>`);
+  await p.press("S");
+  const t = p.last().pageText;
+  has(t, "Table: Distance over time\n| Time (h) | Distance (mi) |\n| --- | --- |\n| 1 | 60 |\n| 2 | 60 |\n| 3 | ___ |");
+  // repeated rows and the second separator survive the line dedupe; pipes in cells are escaped
+  has(t, "| a\\|b | Results |  |\n| --- | --- | --- |\n| x | 1 | 60 |\n|  | 2 | 7 |");
+  has(t, "rate of change", "Second table:");
+  noErrors(p);
+});
+
+test("page: ARIA grids become Markdown too, layout tables stay plain text", async () => {
+  const p = await load(`
+    <p>How old is Ann in this list of students?</p>
+    <div role="table" aria-label="Students"><div role="row"><span role="columnheader">Name</span><span role="columnheader">Age</span></div>
+      <div role="row"><span role="cell">Ann</span><span role="cell">9</span></div></div>
+    <table class="layout"><tr><td><p>Read the passage on the left and answer below.</p></td></tr></table>`);
+  await p.press("S");
+  const t = p.last().pageText;
+  has(t, "Table: Students\n| Name | Age |\n| --- | --- |\n| Ann | 9 |");
+  has(t, "Read the passage on the left");
+  lacks(t, "| Read the passage");
+  noErrors(p);
 });
 
 module.exports = tests;

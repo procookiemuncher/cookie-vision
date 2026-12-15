@@ -460,9 +460,92 @@ STEP: [reasoning 2]`
   // children whose text the parent's innerText would miss or mangle
   const needsOwnWalk = c => {
     const t = tagOf(c);
-    return t === "IFRAME" || t === "SVG" || t === "IMG" || Boolean(c.shadowRoot) || t.includes("-") && !c.matches(MATH_NODES)
-      || c.ownerDocument.defaultView?.getComputedStyle(c).display === "contents";
+    return t === "IFRAME" || t === "SVG" || t === "IMG" || t === "TABLE" || Boolean(c.shadowRoot) || t.includes("-") && !c.matches(MATH_NODES)
+      || c.matches?.(TABLE_ROLES) || c.ownerDocument.defaultView?.getComputedStyle(c).display === "contents";
   };
+
+  // ── Tables as Markdown ────────────────────────────────────
+  // A data table read cell by cell loses which number sits under which heading; as a Markdown table the
+  // rows and columns survive. Layout tables (nested tables, paragraphs in cells, one row or one column)
+  // are read like any other block.
+  const TABLE_ROLES = '[role="table"],[role="grid"],[role="treegrid"]';
+  const FORM_CONTROLS = 'input,textarea,select,[contenteditable="true"],[contenteditable=""],[role="textbox"],math-field,.mq-editable-field';
+
+  function tableRows(t) {
+    const rows = tagOf(t) === "TABLE"
+      ? [...t.rows].map(r => ({ el: r, cells: [...r.cells] }))
+      // ARIA tables: rows and cells of this table only, not of one nested inside it
+      : [...t.querySelectorAll('[role="row"]')].filter(r => r.closest(TABLE_ROLES) === t).map(r => ({
+          el: r,
+          cells: [...r.querySelectorAll('[role="cell"],[role="gridcell"],[role="columnheader"],[role="rowheader"]')].filter(c => c.closest('[role="row"]') === r),
+        }));
+    return rows.filter(r => r.cells.length && r.el.getClientRects().length);
+  }
+
+  function dataTableRows(t) {
+    if (t.querySelector(`table,${TABLE_ROLES}`)) return null;
+    const rows = tableRows(t);
+    if (rows.length < 2 || Math.max(...rows.map(r => r.cells.length)) < 2) return null;
+    if (rows.some(r => r.cells.some(c => cleanText(c).length > 400))) return null;
+    return rows;
+  }
+
+  // what a form control in a cell looks like in the table: a blank, its value, a tick box or the dropdown's choices
+  function controlMark(el) {
+    const type = (el.getAttribute("type") || "").toLowerCase();
+    if (type === "hidden") return "";
+    if (type === "radio" || type === "checkbox") return el.checked ? "[x]" : "[ ]";
+    if (/^(submit|button|reset)$/.test(type)) return el.value || "";
+    if (tagOf(el) === "SELECT") return `[${selectOptionsText(el) || "dropdown"}]`;
+    const v = (el.value ?? "").trim();
+    return v ? `[${v}]` : "___";
+  }
+
+  function cellText(cell) {
+    let t;
+    if (!cell.querySelector(FORM_CONTROLS)) t = extractAccessibleText(cell);
+    else {
+      const clone = cell.cloneNode(true);
+      const live = [...cell.querySelectorAll(FORM_CONTROLS)];
+      [...clone.querySelectorAll(FORM_CONTROLS)].forEach((c, i) => {
+        // a box nested in an editor that was already swapped out is gone from the clone
+        if (clone.contains(c)) c.replaceWith(clone.ownerDocument.createTextNode(` ${controlMark(live[i])} `));
+      });
+      clone.querySelectorAll('[aria-hidden="true"],script,style').forEach(n => n.remove());
+      t = (clone.textContent || "").trim().replace(/\s+/g, " ");
+    }
+    return t.replace(/\|/g, "\\|");
+  }
+
+  function tableToMarkdown(t, rows) {
+    // a cell spanning columns or rows keeps its text in the first slot and leaves the others blank
+    const grid = [];
+    rows.forEach(({ cells }, r) => {
+      grid[r] = grid[r] || [];
+      let col = 0;
+      for (const cell of cells) {
+        while (grid[r][col] !== undefined) col++;
+        const text = cellText(cell);
+        const colSpan = Math.min(Math.max(1, +cell.colSpan || +cell.getAttribute("aria-colspan") || 1), 20);
+        const rowSpan = Math.min(Math.max(1, +cell.rowSpan || +cell.getAttribute("aria-rowspan") || 1), rows.length - r);
+        for (let dr = 0; dr < rowSpan; dr++) {
+          grid[r + dr] = grid[r + dr] || [];
+          for (let dc = 0; dc < colSpan; dc++) grid[r + dr][col + dc] = dr || dc ? "" : text;
+        }
+        col += colSpan;
+      }
+    });
+    const width = Math.max(...grid.map(row => row.length));
+    const line = row => `| ${Array.from({ length: width }, (_, i) => row[i] ?? "").join(" | ")} |`;
+    const captionEl = tagOf(t) === "TABLE" ? t.caption : null;
+    const caption = (captionEl ? cleanText(captionEl) : "") || (t.getAttribute("aria-label") || "").trim();
+    return [
+      ...(caption ? [`Table: ${caption}`] : []),
+      line(grid[0]),
+      `| ${Array(width).fill("---").join(" | ")} |`,
+      ...grid.slice(1).map(line),
+    ].join("\n");
+  }
 
   function getPageText() {
     const sel = window.getSelection?.()?.toString().trim();
@@ -513,6 +596,10 @@ STEP: [reasoning 2]`
             walkChildren(node.shadowRoot.childNodes, node);
             return;
           }
+          if (tag === "TABLE" || node.matches?.(TABLE_ROLES)) {
+            const rows = dataTableRows(node);
+            if (rows) { pushText(node, tableToMarkdown(node, rows)); return; }
+          }
           const kids = [...node.children];
           const mustDescend = kids.some(needsOwnWalk);
           const hasBlockChild = mustDescend || kids.some(c => BLOCK_TEXT_TAGS.has(tagOf(c)) || CONTAINER_TAGS.has(tagOf(c)));
@@ -536,6 +623,8 @@ STEP: [reasoning 2]`
     const cleaned = [];
     for (const line of lines) {
       const normalized = line.trim().toLowerCase();
+      // table rows repeat on purpose (every table has a | --- | row, two rows can hold the same numbers)
+      if (normalized.startsWith("|")) { cleaned.push(line.trim()); continue; }
       if (normalized && !seenLines.has(normalized)) {
         seenLines.add(normalized);
         cleaned.push(line.trim());
@@ -1484,7 +1573,7 @@ Be precise.`;
     if (!taken.length) return { text: "", images: [] };
     const seen = new Set();
     const parts = taken.map((snap, i) => {
-      const lines = snap.text.split("\n").filter(l => !seen.has(l.toLowerCase()) && seen.add(l.toLowerCase()));
+      const lines = snap.text.split("\n").filter(l => l.startsWith("|") || !seen.has(l.toLowerCase()) && seen.add(l.toLowerCase()));
       return `EARLIER PART ${i + 1}:\n${lines.join("\n")}`;
     });
     return {
