@@ -1342,8 +1342,8 @@ Be precise.`;
       left += f.left; top += f.top;
     }
     m.node.style.display = "block";
-    m.node.style.left = `${Math.max(2, left - 14)}px`;
-    m.node.style.top = `${top + height / 2 - 10}px`;
+    m.node.style.left = `${Math.max(2, left - 12)}px`;
+    m.node.style.top = `${top + height / 2 - 7}px`;
   }
 
   // Dashes for several questions at once; each follows its own option
@@ -1352,7 +1352,7 @@ Be precise.`;
     marks = els.map(el => {
       const node = document.createElement("div");
       node.textContent = "-";
-      node.style.cssText = "position:fixed!important;z-index:2147483647!important;font:bold 16px/20px monospace!important;color:rgba(0,0,0,0.55)!important;pointer-events:none!important;user-select:none!important;background:transparent!important;display:none;";
+      node.style.cssText = "position:fixed!important;z-index:2147483647!important;font:bold 12px/14px monospace!important;color:rgba(0,0,0,0.55)!important;pointer-events:none!important;user-select:none!important;background:transparent!important;display:none;";
       document.body.appendChild(node);
       return { el, node };
     });
