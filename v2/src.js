@@ -85,6 +85,8 @@
   };
 
   function detectSubject(pageText) {
+    // a Markdown table's "| --- | --- |" row isn't math
+    pageText = pageText.replace(/^\|(?:\s*:?-+:?\s*\|)+\s*$/gm, "");
     const scores = { Math: 0, English: 0, History: 0, Science: 0 };
     for (const [subject, patterns] of Object.entries(subjectKeywords)) {
       for (const pat of patterns) {
@@ -460,9 +462,92 @@ STEP: [reasoning 2]`
   // children whose text the parent's innerText would miss or mangle
   const needsOwnWalk = c => {
     const t = tagOf(c);
-    return t === "IFRAME" || t === "SVG" || t === "IMG" || Boolean(c.shadowRoot) || t.includes("-") && !c.matches(MATH_NODES)
-      || c.ownerDocument.defaultView?.getComputedStyle(c).display === "contents";
+    return t === "IFRAME" || t === "SVG" || t === "IMG" || t === "TABLE" || Boolean(c.shadowRoot) || t.includes("-") && !c.matches(MATH_NODES)
+      || c.matches?.(TABLE_ROLES) || c.ownerDocument.defaultView?.getComputedStyle(c).display === "contents";
   };
+
+  // ── Tables as Markdown ────────────────────────────────────
+  // A data table read cell by cell loses which number sits under which heading; as a Markdown table the
+  // rows and columns survive. Layout tables (nested tables, paragraphs in cells, one row or one column)
+  // are read like any other block.
+  const TABLE_ROLES = '[role="table"],[role="grid"],[role="treegrid"]';
+  const FORM_CONTROLS = 'input,textarea,select,[contenteditable="true"],[contenteditable=""],[role="textbox"],math-field,.mq-editable-field';
+
+  function tableRows(t) {
+    const rows = tagOf(t) === "TABLE"
+      ? [...t.rows].map(r => ({ el: r, cells: [...r.cells] }))
+      // ARIA tables: rows and cells of this table only, not of one nested inside it
+      : [...t.querySelectorAll('[role="row"]')].filter(r => r.closest(TABLE_ROLES) === t).map(r => ({
+          el: r,
+          cells: [...r.querySelectorAll('[role="cell"],[role="gridcell"],[role="columnheader"],[role="rowheader"]')].filter(c => c.closest('[role="row"]') === r),
+        }));
+    return rows.filter(r => r.cells.length && r.el.getClientRects().length);
+  }
+
+  function dataTableRows(t) {
+    if (t.querySelector(`table,${TABLE_ROLES}`)) return null;
+    const rows = tableRows(t);
+    if (rows.length < 2 || Math.max(...rows.map(r => r.cells.length)) < 2) return null;
+    if (rows.some(r => r.cells.some(c => cleanText(c).length > 400))) return null;
+    return rows;
+  }
+
+  // what a form control in a cell looks like in the table: a blank, its value, a tick box or the dropdown's choices
+  function controlMark(el) {
+    const type = (el.getAttribute("type") || "").toLowerCase();
+    if (type === "hidden") return "";
+    if (type === "radio" || type === "checkbox") return el.checked ? "[x]" : "[ ]";
+    if (/^(submit|button|reset)$/.test(type)) return el.value || "";
+    if (tagOf(el) === "SELECT") return `[${selectOptionsText(el) || "dropdown"}]`;
+    const v = (el.value ?? "").trim();
+    return v ? `[${v}]` : "___";
+  }
+
+  function cellText(cell) {
+    let t;
+    if (!cell.querySelector(FORM_CONTROLS)) t = extractAccessibleText(cell);
+    else {
+      const clone = cell.cloneNode(true);
+      const live = [...cell.querySelectorAll(FORM_CONTROLS)];
+      [...clone.querySelectorAll(FORM_CONTROLS)].forEach((c, i) => {
+        // a box nested in an editor that was already swapped out is gone from the clone
+        if (clone.contains(c)) c.replaceWith(clone.ownerDocument.createTextNode(` ${controlMark(live[i])} `));
+      });
+      clone.querySelectorAll('[aria-hidden="true"],script,style').forEach(n => n.remove());
+      t = (clone.textContent || "").trim().replace(/\s+/g, " ");
+    }
+    return t.replace(/\|/g, "\\|");
+  }
+
+  function tableToMarkdown(t, rows) {
+    // a cell spanning columns or rows keeps its text in the first slot and leaves the others blank
+    const grid = [];
+    rows.forEach(({ cells }, r) => {
+      grid[r] = grid[r] || [];
+      let col = 0;
+      for (const cell of cells) {
+        while (grid[r][col] !== undefined) col++;
+        const text = cellText(cell);
+        const colSpan = Math.min(Math.max(1, +cell.colSpan || +cell.getAttribute("aria-colspan") || 1), 20);
+        const rowSpan = Math.min(Math.max(1, +cell.rowSpan || +cell.getAttribute("aria-rowspan") || 1), rows.length - r);
+        for (let dr = 0; dr < rowSpan; dr++) {
+          grid[r + dr] = grid[r + dr] || [];
+          for (let dc = 0; dc < colSpan; dc++) grid[r + dr][col + dc] = dr || dc ? "" : text;
+        }
+        col += colSpan;
+      }
+    });
+    const width = Math.max(...grid.map(row => row.length));
+    const line = row => `| ${Array.from({ length: width }, (_, i) => row[i] ?? "").join(" | ")} |`;
+    const captionEl = tagOf(t) === "TABLE" ? t.caption : null;
+    const caption = (captionEl ? cleanText(captionEl) : "") || (t.getAttribute("aria-label") || "").trim();
+    return [
+      ...(caption ? [`Table: ${caption}`] : []),
+      line(grid[0]),
+      `| ${Array(width).fill("---").join(" | ")} |`,
+      ...grid.slice(1).map(line),
+    ].join("\n");
+  }
 
   function getPageText() {
     const sel = window.getSelection?.()?.toString().trim();
@@ -513,6 +598,10 @@ STEP: [reasoning 2]`
             walkChildren(node.shadowRoot.childNodes, node);
             return;
           }
+          if (tag === "TABLE" || node.matches?.(TABLE_ROLES)) {
+            const rows = dataTableRows(node);
+            if (rows) { pushText(node, tableToMarkdown(node, rows)); return; }
+          }
           const kids = [...node.children];
           const mustDescend = kids.some(needsOwnWalk);
           const hasBlockChild = mustDescend || kids.some(c => BLOCK_TEXT_TAGS.has(tagOf(c)) || CONTAINER_TAGS.has(tagOf(c)));
@@ -536,6 +625,8 @@ STEP: [reasoning 2]`
     const cleaned = [];
     for (const line of lines) {
       const normalized = line.trim().toLowerCase();
+      // table rows repeat on purpose (every table has a | --- | row, two rows can hold the same numbers)
+      if (normalized.startsWith("|")) { cleaned.push(line.trim()); continue; }
       if (normalized && !seenLines.has(normalized)) {
         seenLines.add(normalized);
         cleaned.push(line.trim());
@@ -560,10 +651,12 @@ STEP: [reasoning 2]`
     return c.toDataURL("image/png");
   }
 
+  // a CSP that blocks data: images fires onerror; a page that never answers at all gets a timeout
   const loadImage = src => new Promise((resolve, reject) => {
     const img = new Image();
-    img.onload = () => resolve(img);
-    img.onerror = reject;
+    const timer = setTimeout(() => reject(new Error("image load timed out")), 3000);
+    img.onload = () => { clearTimeout(timer); resolve(img); };
+    img.onerror = e => { clearTimeout(timer); reject(e); };
     img.src = src;
   });
 
@@ -589,27 +682,157 @@ STEP: [reasoning 2]`
     return drawToDataUrl(await loadImage(svgUrl), w, h);
   }
 
-  // Biggest visible charts/figures on the page, as data URLs. Never throws.
-  async function getPageImages() {
-    const candidates = deepQueryAll("canvas,svg,img")
+  // Logos, avatars, icons, banners and the site's own chrome are never the figure a question is about,
+  // and formulas drawn as SVG by MathJax are already in the page text
+  const IMAGE_NOISE_RE = /(?:^|[\s_\-/.])(?:logo|avatar|icon|emoji|sprite|badge|favicon|profile|spinner|loader|banner|advert|ads?|sponsor|social|share)(?=$|[\s_\-/.\d])/i;
+  // a file name only gets the unambiguous words: "velocity-profile.png", "market-share.png" and
+  // "social_studies_map.png" are figures
+  const FILE_NOISE_RE = /(?:^|[\s_\-/.])(?:logo|avatar|icon|emoji|sprite|favicon|spinner|loader)(?=$|[\s_\-/.\d])/i;
+
+  function isNoiseImage(el, w, h) {
+    if (inChrome(el) || el.closest?.('button,[role="button"],mjx-container,.katex,.MathJax,math')) return true;
+    if (Math.max(w / h, h / w) > 10) return true; // dividers, rules, scrollbars
+    const file = tagOf(el) === "IMG" ? (el.currentSrc || el.src || "").replace(/^data:.*$/s, "").split(/[?#]/)[0].split("/").pop() : "";
+    return IMAGE_NOISE_RE.test(`${el.getAttribute("class") || ""} ${el.id || ""}`) || FILE_NOISE_RE.test(file)
+      || /^(?:logo|avatar|icon|profile picture)\b/i.test(el.getAttribute("alt") || "");
+  }
+
+  // The figures worth sending: biggest visible first, at most MAX_IMAGES, then in page order
+  function imageCandidates() {
+    const seenSrc = new Set();
+    return deepQueryAll("canvas,svg,img")
       .filter(el => !root.contains(el) && !el.closest?.("svg svg"))
       .map(el => {
         const r = el.getBoundingClientRect();
         return { el, w: r.width, h: r.height, area: viewportArea(el) };
       })
-      .filter(c => c.area > 0 && c.w >= MIN_W && c.h >= MIN_H)
-      .sort((a, b) => b.area - a.area);
-    const out = (await Promise.all(candidates.slice(0, MAX_IMAGES).map(async c => {
-      try { return await elementToDataUrl(c.el); }
-      catch (e) { console.log("[ss] image skipped", c.el.tagName, e); return null; }
+      .filter(c => c.area > 0 && c.w >= MIN_W && c.h >= MIN_H && !isNoiseImage(c.el, c.w, c.h))
+      .sort((a, b) => b.area - a.area)
+      .filter(c => {
+        // a thumbnail and its zoomed copy are the same picture
+        const src = tagOf(c.el) === "IMG" && (c.el.currentSrc || c.el.src);
+        if (!src) return true;
+        if (seenSrc.has(src)) return false;
+        seenSrc.add(src);
+        return true;
+      })
+      .slice(0, MAX_IMAGES)
+      .map(c => c.el)
+      .sort(domOrderSort);
+  }
+
+  // The nearest text on one side of an element, climbing out of wrappers that hold nothing else
+  function textBeside(el, side) {
+    const step = side === "before" ? "previousSibling" : "nextSibling";
+    for (let n = el, depth = 0; n && depth < 6 && tagOf(n) !== "BODY"; n = n.parentElement, depth++) {
+      for (let s = n[step]; s; s = s[step]) {
+        if (s.nodeType === 1 && (root.contains(s) || SKIP_TEXT_TAGS.has(tagOf(s)))) continue;
+        const t = s.nodeType === 3 ? s.nodeValue.trim().replace(/\s+/g, " ") : s.nodeType === 1 ? cleanText(s) : "";
+        if (t.length >= 3) return t;
+      }
+    }
+    return "";
+  }
+
+  // What the model is told about a picture: [IMAGE 2 near: "Figure 3 | Question 2: use the graph..."]
+  function imageNear(el) {
+    const caption = el.closest?.("figure")?.querySelector("figcaption");
+    const labelledBy = (el.getAttribute("aria-labelledby") || "").split(/\s+/).filter(Boolean)
+      .map(id => el.ownerDocument.getElementById(id)).filter(Boolean).map(cleanText).join(" ");
+    const own = [caption ? cleanText(caption) : "", labelledBy, el.getAttribute("aria-label"), el.getAttribute("alt"), el.getAttribute("title"),
+      tagOf(el) === "SVG" ? el.querySelector("title")?.textContent : ""].map(t => (t || "").trim().replace(/\s+/g, " ")).filter(Boolean);
+    const before = textBeside(el, "before");
+    const around = before ? before.slice(-120) : textBeside(el, "after").slice(0, 120);
+    return [...new Set([...own, around].filter(Boolean))].join(" | ").slice(0, 200);
+  }
+
+  // ── CSS diagrams ──────────────────────────────────────────
+  // A number line, labelled shape or fraction bar built from positioned <div>s reads as "0 A B C 1" in the
+  // page text, which says nothing about where anything sits. Spotted by its labels (several short texts,
+  // absolutely positioned inside one positioned box) and drawn to a picture through SVG <foreignObject>.
+  // Same-origin DOM only; a CSP that blocks data: images, or a browser that taints the canvas, just means
+  // no picture.
+  const DIAGRAM_MIN_LABELS = 4, DIAGRAM_MAX_NODES = 400, DIAGRAM_MAX_LEAVES = 2000;
+
+  function findCssDiagram(skip = []) {
+    const labelsIn = new Map();
+    let checked = 0;
+    for (const el of deepQueryAll("div,span,p,label,b,i,em,strong,sub,sup")) {
+      if (el.children.length || root.contains(el)) continue;
+      const t = (el.textContent || "").trim();
+      if (!t || t.length > 12) continue;
+      if (++checked > DIAGRAM_MAX_LEAVES) break;
+      const win = el.ownerDocument.defaultView;
+      // the label itself, or the tick/marker wrapping it, is what's positioned
+      let abs = null;
+      for (let n = el, i = 0; n && i < 3 && !abs; n = n.parentElement, i++) if (win.getComputedStyle(n).position === "absolute") abs = n;
+      if (!abs) continue;
+      let box = abs.parentElement;
+      while (box && tagOf(box) !== "BODY" && win.getComputedStyle(box).position === "static") box = box.parentElement;
+      if (!box || tagOf(box) === "BODY") continue;
+      if (!labelsIn.has(box)) labelsIn.set(box, new Set());
+      labelsIn.get(box).add(abs);
+    }
+    let best = null, bestCount = DIAGRAM_MIN_LABELS - 1;
+    for (const [box, labels] of labelsIn) {
+      if (labels.size <= bestCount || inChrome(box) || skip.some(s => box.contains(s) || s.contains(box))) continue;
+      const r = box.getBoundingClientRect();
+      if (r.width < MIN_W || r.height < MIN_H || r.width > 2000 || r.height > 2000 || !viewportArea(box)) continue;
+      if (box.querySelectorAll("*").length > DIAGRAM_MAX_NODES) continue;
+      best = box;
+      bestCount = labels.size;
+    }
+    return best;
+  }
+
+  // computed styles copied inline, so the copy inside the SVG lays out like the page did
+  const DIAGRAM_STYLES = ["display", "position", "left", "top", "right", "bottom", "width", "height", "box-sizing",
+    "margin-top", "margin-right", "margin-bottom", "margin-left", "padding-top", "padding-right", "padding-bottom", "padding-left",
+    "border-top", "border-right", "border-bottom", "border-left", "border-radius", "background-color", "background-image",
+    "color", "font-family", "font-size", "font-weight", "font-style", "line-height", "text-align", "vertical-align",
+    "white-space", "letter-spacing", "text-decoration", "transform", "transform-origin", "opacity", "z-index", "overflow",
+    "flex-direction", "justify-content", "align-items", "gap", "grid-template-columns", "grid-template-rows"];
+
+  async function rasterizeElement(el) {
+    const r = el.getBoundingClientRect();
+    const w = Math.round(r.width), h = Math.round(r.height);
+    const win = el.ownerDocument.defaultView;
+    const clone = el.cloneNode(true);
+    const from = [el, ...el.querySelectorAll("*")], to = [clone, ...clone.querySelectorAll("*")];
+    from.forEach((node, i) => {
+      const cs = win.getComputedStyle(node);
+      to[i].setAttribute("style", DIAGRAM_STYLES.map(p => `${p}:${cs.getPropertyValue(p)}`).filter(d => !/:$/.test(d)).join(";"));
+    });
+    clone.querySelectorAll("script,iframe,object,embed").forEach(n => n.remove());
+    // the copy sits at the top-left corner of its own picture
+    clone.style.position = "relative";
+    clone.style.left = clone.style.top = "0";
+    clone.style.margin = "0";
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}"><foreignObject x="0" y="0" width="100%" height="100%">${new XMLSerializer().serializeToString(clone)}</foreignObject></svg>`;
+    return drawToDataUrl(await loadImage("data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg)), w, h);
+  }
+
+  // Biggest visible charts/figures on the page as { src, near }: a data URL (or a URL the worker can
+  // fetch) and the page text next to it, plus one CSS-built diagram if there's room. Never throws.
+  async function getPageImages(els = imageCandidates()) {
+    const out = (await Promise.all(els.map(async el => {
+      try { return { src: await elementToDataUrl(el), near: imageNear(el) }; }
+      catch (e) { console.log("[ss] image skipped", el.tagName, e); return null; }
     }))).filter(Boolean);
+    if (out.length < MAX_IMAGES) {
+      try {
+        const diagram = findCssDiagram(els);
+        if (diagram) out.push({ src: await rasterizeElement(diagram), near: `diagram drawn on the page | ${imageNear(diagram)}` });
+      } catch (e) { console.log("[ss] css diagram skipped", e); }
+    }
     console.log("[ss] images", out.length);
     return out;
   }
 
   // ── Worker API ────────────────────────────────────────────
-  async function solveWithWorker(pageText, promptOverride, snapshotImages = [], multi = false) {
-    const images = [...snapshotImages, ...await getPageImages()].slice(-MAX_TOTAL_IMAGES);
+  // pageImages: already captured by the caller (image-only pages), so they aren't captured twice
+  async function solveWithWorker(pageText, promptOverride, snapshotImages = [], multi = false, pageImages = null) {
+    const images = [...snapshotImages, ...(pageImages || await getPageImages())].slice(-MAX_TOTAL_IMAGES);
     const subject = detectSubject(pageText);
     const prompt = promptOverride || promptsConfig[subject];
 
@@ -617,7 +840,7 @@ STEP: [reasoning 2]`
       const res = await fetch(`${WORKER_URL}/solve`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ key: ACCESS_KEY, pageText, subject, prompt, images, multi, mode: promptOverride === mcqPrompt ? "choice" : promptOverride === blanksPrompt ? "blanks" : "solve" })
+        body: JSON.stringify({ key: ACCESS_KEY, pageText, subject, prompt, images: images.map(i => i.src), imageNotes: images.map(i => i.near || ""), multi, mode: promptOverride === mcqPrompt ? "choice" : promptOverride === blanksPrompt ? "blanks" : "solve" })
       });
 
       if (!res.ok) {
@@ -627,7 +850,7 @@ STEP: [reasoning 2]`
 
       const data = await res.json();
       if (data.error) throw new Error(data.error);
-      return data.result;
+      return tidyReply(data.result);
     } catch (e) {
       e.fromWorker = true;
       throw e;
@@ -652,6 +875,19 @@ STEP: [reasoning 2]`
     return t.length > 4000 ? t.slice(0, 4000) : t;
   }
 
+  // The worker tidies replies already; this covers an older worker or a model having an off day:
+  // "**Answer:** 5", "- Step 2: x", "Box 3) y" and ``` fences -> "ANSWER: 5", "STEP 2: x", "BOX 3: y"
+  const MARKER_RE = /^\s*(?:[>•-]\s*|\*\s+)*(\*\*|__)?\s*(answer|type|step|choice|box)\s*(\d+)?\s*(?:\*\*|__)?\s*([:.)-])\s*(?:\*\*|__)?(.*)$/i;
+
+  function tidyReply(raw) {
+    return String(raw ?? "").split("\n").filter(l => !/^\s*```/.test(l)).map(line => {
+      const m = MARKER_RE.exec(line);
+      if (!m || (m[4] !== ":" && !m[3])) return line;
+      const rest = (m[1] ? m[5].replace(/\s*(?:\*\*|__)\s*$/, "") : m[5]).trim();
+      return `${m[2].toUpperCase()}${m[3] ? ` ${m[3]}` : ""}: ${rest}`;
+    }).join("\n");
+  }
+
   function parseResponse(text) {
     const lines = text.split("\n").map(l => l.trim()).filter(Boolean);
     let answer = "", type = "";
@@ -659,7 +895,8 @@ STEP: [reasoning 2]`
     for (const line of lines) {
       if (line.startsWith("ANSWER:")) answer = line.replace("ANSWER:", "").trim();
       else if (line.startsWith("TYPE:")) type = line.replace("TYPE:", "").trim();
-      else if (line.startsWith("STEP:")) parsedSteps.push(line.replace("STEP:", "").trim());
+      // a single question's steps sometimes come numbered ("STEP 2:")
+      else if (/^STEP\s*\d*:/.test(line)) parsedSteps.push(line.replace(/^STEP\s*\d*:/, "").trim());
     }
     type = /^none$/i.test(type) ? "" : type;
     // model skipped TYPE: fall back to the answer with the latex stripped
@@ -1394,6 +1631,114 @@ Be precise.`;
     return "";
   }
 
+  // ── Answer box format hints ───────────────────────────────
+  // What the box itself says about the answer it wants: its attributes, a unit printed next to it, and
+  // rounding rules from the text around it. Without these the model types "12.5 cm" into a box that
+  // already has "cm" after it, or 12.5 where the page asked for the nearest whole number.
+  const UNIT_WORDS = new Set(("% ‰ ° °C °F $ € £ ¥ ¢ ₹ mm cm m km in ft yd mi mg g kg lb lbs oz mL ml L kL s sec ms min h hr hrs " +
+    "mph kph N kN J kJ cal kcal W kW Pa kPa atm mmHg mol M K Hz kHz V mA Ω eV units unit degrees degree percent dollars cents " +
+    "seconds minutes hours days weeks years meters metres centimeters kilometers millimeters inches feet yards miles grams " +
+    "kilograms pounds ounces liters litres milliliters gallons cups").split(" "));
+
+  // "cm²", "m/s", "%", "square units" from the start of the text after a box; "$" from the end of the text before it
+  function unitToken(text, side) {
+    const t = (text || "").trim();
+    if (side === "before") return /[$€£¥₹]$/.test(t) ? t.slice(-1) : "";
+    const m = t.match(/^((?:sq\.?|square|cu\.?|cubic)\s+)?([^\s,;:!?()]+?)(\^?[23]|[²³])?\.?(?=[\s,;:!?)]|$)/);
+    if (!m) return "";
+    if (!m[2].split("/").every(u => UNIT_WORDS.has(u) || (u.length > 2 && UNIT_WORDS.has(u.toLowerCase())))) return "";
+    // one-letter units and "in" are words or variables too ("m and n", "in the table"): only on their own
+    const alone = /^[\s.,;:!?)]*$/.test(t.slice(m[0].length));
+    if (!m[1] && !m[3] && !alone && (m[2] === "in" || /^[a-zA-Z]$/.test(m[2]))) return "";
+    return m[0].replace(/\.$/, "");
+  }
+
+  // the text printed right next to a box, from its own siblings or its wrapper's (stops at another box)
+  function besideBox(el, side) {
+    const step = side === "after" ? "nextSibling" : "previousSibling";
+    for (let n = el, depth = 0; n && depth < 3 && tagOf(n) !== "BODY"; n = n.parentElement, depth++) {
+      if (depth && n.querySelectorAll(ANSWER_BOX_SELECTOR).length > 1) break;
+      for (let s = n[step]; s; s = s[step]) {
+        if (s.nodeType === 1 && (s.matches(ANSWER_BOX_SELECTOR) || s.querySelector(ANSWER_BOX_SELECTOR))) return "";
+        const t = s.nodeType === 3 ? s.nodeValue : s.nodeType === 1 && !SKIP_TEXT_TAGS.has(tagOf(s)) ? cleanText(s) : "";
+        if (!t || !t.trim()) continue;
+        // a short <span>cm</span> or input-group addon is a label; a whole next paragraph isn't
+        if (s.nodeType === 1 && t.trim().length > 16) return "";
+        return side === "after" ? t.trim().slice(0, 24) : t.trim().slice(-24);
+      }
+    }
+    return "";
+  }
+
+  const FORMAT_RULE_RES = [
+    /\bround(?:ed|ing)?\b[^.;\n]{0,40}?\b(?:to|the)\s+(?:the\s+)?nearest\s+(?:whole(?:\s+number)?|integer|tenths?|hundredths?|thousandths?|ten-thousandths?|tens?|hundreds?|thousands?|cents?|dollars?|degrees?|percent|units?)\b/i,
+    /\b(?:nearest|closest)\s+(?:whole\s+number|integer|tenth|hundredth|thousandth|cent|degree|percent)\b/i,
+    /\b(?:\d+|one|two|three|four|five|six)\s+(?:decimal\s+places?|significant\s+(?:figures|digits)|sig\.?\s*figs?)\b/i,
+    /\b(?:in|as)\s+(?:an?\s+)?(?:simplest\s+(?:radical\s+)?form|lowest\s+terms|(?:improper|mixed|proper)\s+(?:fraction|number)|fraction|decimal|percent(?:age)?|whole\s+number|integer|scientific\s+notation|exact\s+(?:form|value|answer)|radical\s+form|terms\s+of\s+(?:π|pi)|slope[-\s]intercept\s+form|point[-\s]slope\s+form|standard\s+form|vertex\s+form|factored\s+form|interval\s+notation|set[-\s]builder\s+notation|radians|degrees)\b/i,
+    /\bdo\s+not\s+(?:round|include\s+(?:the\s+)?(?:units|commas|spaces|dollar\s+signs?|percent\s+signs?))\b/i,
+    /\binclude\s+(?:the\s+)?units\b/i,
+    /\b(?:no|without)\s+(?:units|commas|spaces)\b/i,
+    /\buse\s+(?:π|pi|g)\s*(?:=|≈)\s*[\d.]+/i,
+  ];
+
+  // "round to the nearest tenth", "as a fraction in simplest form", "2 decimal places" -> at most 3 short rules
+  function formatRules(text) {
+    const found = [];
+    for (const re of FORMAT_RULE_RES) {
+      const m = (text || "").match(re);
+      if (m) found.push(m[0].replace(/\s+/g, " ").trim());
+    }
+    const lower = found.map(f => f.toLowerCase());
+    return found.filter((f, i) => !lower.some((o, j) => j !== i && o.includes(lower[i]) && (o !== lower[i] || j < i))).slice(0, 3);
+  }
+
+  const GENERIC_HINT_RE = /^(?:(?:type|enter|write|input|add|your|an|the|answer|response|text|value|here|\.{3}|…)\s*)*$/i;
+
+  function boxHints(el, context = "") {
+    const attr = n => (el.getAttribute?.(n) || "").trim();
+    const hints = [];
+    const type = attr("type").toLowerCase();
+    if (type === "number" || /^(?:numeric|decimal)$/i.test(attr("inputmode"))) hints.push("numbers only");
+    const step = attr("step");
+    if (/^\d*\.?\d+$/.test(step) && +step > 0) {
+      const places = (step.split(".")[1] || "").length;
+      hints.push(+step === 1 ? "whole numbers (step 1)" : places ? `${places} decimal place${places > 1 ? "s" : ""} (step ${step})` : `steps of ${step}`);
+    }
+    if (attr("min") || attr("max")) hints.push(`between ${attr("min") || "…"} and ${attr("max") || "…"}`);
+    const maxLen = +attr("maxlength");
+    if (maxLen > 0 && maxLen < 10000) hints.push(`max ${maxLen} characters`);
+    if (attr("pattern")) hints.push(`must match the pattern ${attr("pattern").slice(0, 60)}`);
+    const placeholder = attr("placeholder") || attr("data-placeholder") || attr("aria-placeholder");
+    if (placeholder && !GENERIC_HINT_RE.test(placeholder)) hints.push(`placeholder "${placeholder.slice(0, 60)}"`);
+    const label = attr("aria-label") || attr("title");
+    if (label && label.length <= 80 && !GENERIC_HINT_RE.test(label) && !context.includes(label)) hints.push(`labelled "${label}"`);
+    const before = unitToken(besideBox(el, "before"), "before");
+    const after = unitToken(besideBox(el, "after"), "after");
+    if (before) hints.push(`"${before}" printed before the box`);
+    if (after) hints.push(`"${after}" printed after the box`);
+    const described = attr("aria-describedby").split(/\s+/).filter(Boolean)
+      .map(id => el.ownerDocument.getElementById(id)).filter(Boolean).map(cleanText).join(" ");
+    const rules = formatRules(`${context} ${described} ${label} ${placeholder}`);
+    if (rules.length) hints.push(`the page says: ${rules.join("; ")}`);
+    return hints.join(", ");
+  }
+
+  // one box in the FILL-IN BOXES list: kind, format hints, then the text around it
+  function boxLine(el, n, boxes) {
+    const context = boxContext(el, boxes);
+    const hints = boxHints(el, context);
+    return `BOX ${n} (${boxKind(el)}${hints ? `format: ${hints} | ` : ""}nearby text: ${context || "none"})`;
+  }
+
+  // rules written once for the whole worksheet ("Round all answers to the nearest hundredth."): only from
+  // lines that aren't some box's own text, those are already on that box's line
+  function pageRulesLine(text, boxes) {
+    const contexts = boxes.map(el => boxContext(el, boxes));
+    const loose = text.split("\n").filter(line => !contexts.some(c => c.includes(line.trim()))).join("\n");
+    const rules = formatRules(loose);
+    return rules.length ? `FORMAT RULES ON THIS PAGE: ${rules.join("; ")}\n` : "";
+  }
+
   function domOrderSort(a, b) {
     if (a === b) return 0;
     const pos = a.compareDocumentPosition(b);
@@ -1403,10 +1748,9 @@ Be precise.`;
   // Page with several fill-in boxes (e.g. a list of Spanish questions): one request, one answer per box
   async function runBlanksSolve(boxes, ctx) {
     boxes = boxes.sort(domOrderSort);
-    const list = boxes.map((el, i) => {
-      return `BOX ${i + 1} (${boxKind(el)}nearby text: ${boxContext(el, boxes) || "none"})`;
-    }).join("\n");
-    const pageText = `${ctx.text}${getPageText()}\n\nFILL-IN BOXES (top to bottom):\n${list}`;
+    const list = boxes.map((el, i) => boxLine(el, i + 1, boxes)).join("\n");
+    const text = getPageText();
+    const pageText = `${ctx.text}${text}\n\n${pageRulesLine(text, boxes)}FILL-IN BOXES (top to bottom):\n${list}`;
     const raw = await solveWithWorker(pageText, blanksPrompt, ctx.images);
     console.log("[ss] blanks reply:", JSON.stringify(raw.slice(0, 600)));
     const answers = [];
@@ -1428,9 +1772,10 @@ Be precise.`;
         const opts = it.options.map(o => `${o.letter}. ${o.text.slice(0, 80)}`).join(" ; ");
         return `BOX ${i + 1} (${it.multi ? "select all that apply, reply with comma-separated option letters" : "multiple choice, reply with the option letter only"}. question: ${groupContext(it.els, allChoiceGroups)} | OPTIONS: ${opts})`;
       }
-      return `BOX ${i + 1} (${boxKind(it.el)}nearby text: ${boxContext(it.el, allBoxEls) || "none"})`;
+      return boxLine(it.el, i + 1, allBoxEls);
     }).join("\n");
-    const raw = await solveWithWorker(`${ctx.text}${getPageText()}\n\nFILL-IN BOXES (top to bottom):\n${list}`, blanksPrompt, ctx.images);
+    const text = getPageText();
+    const raw = await solveWithWorker(`${ctx.text}${text}\n\n${pageRulesLine(text, allBoxEls)}FILL-IN BOXES (top to bottom):\n${list}`, blanksPrompt, ctx.images);
     console.log("[ss] mixed reply:", JSON.stringify(raw.slice(0, 600)));
     const picks = [], summary = [];
     for (const m of raw.matchAll(/^\s*BOX\s*(\d+)\s*[:.)-]\s*(.+)$/gim)) {
@@ -1484,12 +1829,15 @@ Be precise.`;
     if (!taken.length) return { text: "", images: [] };
     const seen = new Set();
     const parts = taken.map((snap, i) => {
-      const lines = snap.text.split("\n").filter(l => !seen.has(l.toLowerCase()) && seen.add(l.toLowerCase()));
+      const lines = snap.text.split("\n").filter(l => l.startsWith("|") || !seen.has(l.toLowerCase()) && seen.add(l.toLowerCase()));
       return `EARLIER PART ${i + 1}:\n${lines.join("\n")}`;
     });
     return {
       text: `${parts.join("\n\n")}\n\nCURRENT PART (answer this one, using the earlier parts as context):\n`,
-      images: taken.flatMap(s => s.images)
+      // a snapshot's pictures say which earlier part they came from; a pasted screenshot has no text of its own
+      images: taken.flatMap((snap, i) => snap.images.map(img => snap.text
+        ? { ...img, near: `EARLIER PART ${i + 1}${img.near ? `: ${img.near}` : ""}` }
+        : img))
     };
   }
 
@@ -1588,15 +1936,24 @@ Be precise.`;
 
     try {
       let pageText = ctx.text + getPageText();
-      if ((!pageText || pageText.length < 20) && ctx.images.length) {
-        pageText = "Solve the question shown in the attached image(s).";
+      let pageImages = null;
+      if (pageText.trim().length < 20) {
+        // next to no text: the question is probably a picture (a canvas, a scanned worksheet), so look before giving up
+        pageImages = await getPageImages();
+        if (ctx.images.length || pageImages.length) {
+          pageText = `${pageText.trim() ? `${pageText.trim()}\n` : ""}Solve the question shown in the attached image(s).`;
+        }
       }
-      if (!pageText || pageText.length < 20) {
+      if (pageText.trim().length < 20) {
         elStep.innerHTML = `<span style="color:rgba(0,0,0,0.4);font-size:11px;font-family:monospace">no text found</span>`;
         show();
         return;
       }
-      const raw = await solveWithWorker(pageText, undefined, ctx.images);
+      // the one box Alt+T will type into: its format decides what TYPE: should look like
+      // (with one box on the page, a rounding rule anywhere on it is about that box)
+      const format = boxes.length === 1 ? boxHints(boxes[0], `${boxContext(boxes[0], boxes)}\n${pageText}`) : "";
+      if (format) pageText += `\n\nANSWER BOX FORMAT: ${format}`;
+      const raw = await solveWithWorker(pageText, undefined, ctx.images, false, pageImages);
       const parsed = parseResponse(raw);
       console.log("[ss] solve reply:", JSON.stringify(raw.slice(0, 300)), "-> type:", JSON.stringify(parsed.type));
       if (!parsed.answer && !parsed.steps.length) {
@@ -1630,7 +1987,7 @@ Be precise.`;
     const reader = new FileReader();
     reader.onload = async () => {
       if (typeof reader.result !== "string") return;
-      snapshots.push({ text: "", images: [reader.result] });
+      snapshots.push({ text: "", images: [{ src: reader.result, near: "pasted screenshot" }] });
       console.log("[ss] pasted image snapshot", snapshots.length);
       for (let i = 0; i < 2; i++) {
         setBusy(true); await new Promise(r => setTimeout(r, 150));
