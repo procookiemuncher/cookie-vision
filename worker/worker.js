@@ -72,6 +72,59 @@ async function imagePart(src) {
   }
 }
 
+// ── Code execution ───────────────────────────────────────
+// Python only for pages that compute something: operators between numbers, powers, LaTeX, math
+// symbols, "x = 5". Bare digits don't count: question numbers, dates and "BOX 1" are on every page.
+const MATH_TEXT = [
+  /\d\s*[+*×÷^=<>≤≥]\s*[-−(]?\s*\d/,
+  /\d\s+[-−]\s+\d/,
+  /\d\s*[x×]\s*\d/,
+  /(?<![\d/.])\d+\s*\/\s*\d+(?![\d/])/,
+  /\b[a-zA-Z]\s*\^\s*[-(]?\w/,
+  /(?<![\w.])[a-zA-Z]\s*=\s*[-−(]?\s*\d/,
+  /\\(?:frac|sqrt|cdot|times|div|pi|int|sum|log|ln|sin|cos|tan|theta)(?![a-zA-Z])/,
+  /[√π∫∑≤≥≠±×÷²³]/,
+  /\b(?:sin|cos|tan|log|ln)\s*\(/i,
+];
+const looksMathy = text => MATH_TEXT.some(re => re.test(text));
+const wantsCode = (subject, pageText) => subject === "Math" || subject === "Science" || looksMathy(pageText);
+
+const CODE_NOTE = `PYTHON: you can run Python code. Use it to do or check every calculation (arithmetic, powers, roots, logs, trig, unit conversions, rounding) instead of working it out in your head. Then write the reply in the format below as plain text after the code: never print the reply from the code and never put it in a code block.`;
+
+// ── Reading the reply ────────────────────────────────────
+// "**Answer:** 5", "- STEP: x", "Box 2) y" -> the plain "ANSWER: 5" lines the bookmarklet reads.
+// A single question's steps carry no number ("Step 1:" -> "STEP:"); fill-in boxes keep theirs.
+const MARKER_RE = /^\s*(?:[>•-]\s*|\*\s+)*(\*\*|__)?\s*(answer|type|step|choice|box)\s*(\d+)?\s*(?:\*\*|__)?\s*([:.)-])\s*(?:\*\*|__)?(.*)$/i;
+
+function tidyLine(line, kind) {
+  const m = MARKER_RE.exec(line);
+  if (!m || (m[4] !== ":" && !m[3])) return line;
+  const label = m[2].toUpperCase();
+  const n = m[3] && (label === "BOX" || (label === "STEP" && kind === "blanks")) ? ` ${m[3]}` : "";
+  const rest = (m[1] ? m[5].replace(/\s*(?:\*\*|__)\s*$/, "") : m[5]).trim();
+  return `${label}${n}: ${rest}`;
+}
+
+const START_RE = { solve: /^ANSWER:/, choice: /^CHOICE:/, blanks: /^BOX 1:/ };
+
+// Text parts only. With code execution the model may write a draft, run Python, then write the real
+// reply: keep what comes after the last code run, or failing that, everything from the last ANSWER:/CHOICE:/BOX 1:.
+function replyText(parts, kind) {
+  const segments = [""];
+  let ranCode = false;
+  for (const p of parts) {
+    if (p.executableCode || p.codeExecutionResult) { ranCode = true; segments.push(""); }
+    else if (!p.thought && typeof p.text === "string") segments[segments.length - 1] += p.text;
+  }
+  const tidy = t => t.split("\n").filter(l => !/^\s*```/.test(l)).map(l => tidyLine(l, kind));
+  if (!ranCode) return tidy(segments.join("")).join("\n");
+  const after = tidy(segments[segments.length - 1]);
+  const lines = after.some(l => START_RE[kind].test(l)) ? after : tidy(segments.filter(t => t.trim()).join("\n"));
+  let at = -1;
+  lines.forEach((l, i) => { if (START_RE[kind].test(l)) at = i; });
+  return (at > 0 ? lines.slice(at) : lines).join("\n");
+}
+
 // ── Prompts ──────────────────────────────────────────────
 // the bookmarklet guesses the subject from the page's words; anything else gets no extra rules
 const SUBJECT_RULES = {
@@ -113,8 +166,8 @@ const SELF_CHECK = {
 - A box's format hints (numbers only, decimal places, a unit printed before or after it, placeholder, max characters, pattern, rounding rules) say exactly what fits: when a unit or $ is printed next to the box, type the number only; keep trailing zeros when decimal places are given`,
 };
 
-function buildPrompt({ mode, multi, pageText, subject, hasImages }) {
-  const rules = SUBJECT_RULES[subject] ? `\n${SUBJECT_RULES[subject]}\n` : "";
+function buildPrompt({ mode, multi, pageText, subject, hasImages, code }) {
+  const rules = (SUBJECT_RULES[subject] ? `\n${SUBJECT_RULES[subject]}\n` : "") + (code ? `\n${CODE_NOTE}\n` : "");
 
   // multiple choice: the letter(s) first, then the worked steps for Alt+H
   if (mode === "choice") {
@@ -237,8 +290,11 @@ export default {
     const imageParts = (await Promise.all((Array.isArray(images) ? images : []).slice(0, 8).map(imagePart))).filter(Boolean);
 
     const subject = SUBJECT_RULES[body.subject] ? body.subject : "Default";
-    const isChoice = mode === "choice";
-    const fullPrompt = buildPrompt({ mode, multi, pageText, subject, hasImages: imageParts.length > 0 });
+    const kind = mode === "choice" || mode === "blanks" ? mode : "solve";
+    const isChoice = kind === "choice";
+    // Python checks the arithmetic, but only where there is arithmetic: it costs time on everything else
+    const code = wantsCode(subject, pageText);
+    const fullPrompt = buildPrompt({ mode: kind, multi, pageText, subject, hasImages: imageParts.length > 0, code });
 
     try {
       const { response, data, raw } = await callGemini(
@@ -248,10 +304,11 @@ export default {
           headers: { "Content-Type": "application/json", "x-goog-api-key": env.GEMINI_API_KEY },
           body: JSON.stringify({
             contents: [{ parts: [{ text: fullPrompt }, ...imageParts] }],
+            tools: code ? [{ codeExecution: {} }] : undefined,
             generationConfig: {
               temperature: 0,
-              // thinking tokens come out of this too, so leave plenty of room
-              maxOutputTokens: isChoice ? 8192 : 16384,
+              // thinking tokens and the Python code come out of this too, so leave plenty of room
+              maxOutputTokens: (isChoice ? 8192 : 16384) + (code ? 4096 : 0),
               thinkingConfig: { thinkingBudget: 1024 },
             },
           }),
@@ -267,10 +324,7 @@ export default {
       const candidate = data.candidates?.[0];
       const finishReason = candidate?.finishReason;
       const parts = candidate?.content?.parts || [];
-      let text = parts
-        .filter((part) => !part.thought && typeof part.text === "string")
-        .map((part) => part.text)
-        .join("");
+      let text = replyText(parts, kind);
 
       if (finishReason === "MAX_TOKENS") {
         // keep whatever finished; the last line is probably cut in half
@@ -288,7 +342,7 @@ export default {
         );
       }
 
-      return json({ result: text, model: MODEL });
+      return json({ result: text, model: MODEL, code });
 
     } catch (err) {
       return json({ error: err.message }, 500);

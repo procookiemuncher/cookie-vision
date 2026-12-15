@@ -118,4 +118,53 @@ test("worker: solve and blanks prompts self-check units, signs and rounding", as
   has(blanks.prompt, "SELF-CHECK", "type the number only", "BOX 1:");
 });
 
+// ── code execution ─────────────────────────────────────────
+const tools = sent => JSON.stringify(sent[0].tools || []);
+
+test("worker: Python only for math/science or pages with real arithmetic", async () => {
+  const math = await exchange({ ...page, subject: "Math" });
+  assert.ok(tools(math.sent).includes("codeExecution"), "math gets code execution");
+  has(math.prompt, "PYTHON");
+  const sci = await exchange({ ...page, subject: "Science" });
+  assert.ok(tools(sci.sent).includes("codeExecution"));
+  const eq = await exchange({ pageText: "Solve for x: 3x + 5 = 20. Show your work.", mode: "solve", subject: "Default" });
+  assert.ok(tools(eq.sent).includes("codeExecution"), "an equation turns it on without a subject");
+  const words = await exchange({ pageText: "Question 1 of 10, due 12/14/2026. Who wrote Hamlet?", mode: "solve", subject: "English" });
+  assert.strictEqual(tools(words.sent), "[]", "no arithmetic, no Python");
+  lacks(words.prompt, "PYTHON");
+  const vocab = await exchange({ pageText: "Translate.\n\nFILL-IN BOXES (top to bottom):\nBOX 1 (nearby text: hola)\nBOX 2 (nearby text: adios)", mode: "blanks" }, () => [{ text: "BOX 1: hello" }]);
+  assert.strictEqual(tools(vocab.sent), "[]", "BOX numbers alone aren't math");
+});
+
+test("worker: code parts are dropped and only the reply after the last run is kept", async () => {
+  const r = await exchange({ ...page, subject: "Math" }, () => [
+    { text: "let me think", thought: true },
+    { text: "I'll check this in Python.\nANSWER: 140\nSTEP: draft" },
+    { executableCode: { language: "PYTHON", code: "print(12*12)" } },
+    { codeExecutionResult: { outcome: "OUTCOME_OK", output: "144\n" } },
+    { text: "**ANSWER:** 144\n**TYPE:** 144\nStep 1: $12 \\times 12$\nSTEP: $144$" },
+  ]);
+  assert.strictEqual(r.status, 200);
+  assert.strictEqual(r.out.result, "ANSWER: 144\nTYPE: 144\nSTEP: $12 \\times 12$\nSTEP: $144$");
+  assert.strictEqual(r.out.code, true);
+});
+
+test("worker: reply written before the code ran is still found", async () => {
+  const r = await exchange({ ...page, subject: "Math" }, () => [
+    { text: "Working.\nANSWER: 144\nTYPE: 144\nSTEP: $12 \\cdot 12$" },
+    { executableCode: { language: "PYTHON", code: "print(12*12)" } },
+    { codeExecutionResult: { outcome: "OUTCOME_OK", output: "144\n" } },
+    { text: "The code agrees." },
+  ]);
+  assert.strictEqual(r.out.result, "ANSWER: 144\nTYPE: 144\nSTEP: $12 \\cdot 12$\nThe code agrees.");
+});
+
+test("worker: markdown around the markers is cleaned up", async () => {
+  const solve = await exchange({ ...page, subject: "Math" }, () => [{ text: "```\n**Answer:** 4\n- **Type:** 4\n* Step 2: $2+2$\n```" }]);
+  assert.strictEqual(solve.out.result, "ANSWER: 4\nTYPE: 4\nSTEP: $2+2$");
+  const blanks = await exchange({ pageText: "Add.\n\nFILL-IN BOXES (top to bottom):\nBOX 1 (nearby text: 3 + 4 =)", mode: "blanks" },
+    () => [{ text: "**Box 1)** 7\nStep 1: $3+4=7$\nstep-by-step done" }]);
+  assert.strictEqual(blanks.out.result, "BOX 1: 7\nSTEP 1: $3+4=7$\nstep-by-step done");
+});
+
 module.exports = tests;
