@@ -253,6 +253,8 @@ ${JSON_LATEX}`,
 
 const TYPE_RULE = "the literal plain text a student would type or paste into the answer box for this question — no LaTeX, no $ signs, no units unless the box asks for them. For short/math boxes give the exact value (e.g. x=5, 3/4, 2.47, mitochondria). For free-response, explanation, or short-essay questions, write the full clear plain-text response ready to paste. Write NONE only if the question cannot be answered in text (e.g. drawing a graph or plotting points)";
 
+const IMAGES_NOTE = `Images of the charts/figures on the page are attached after the page text, each right after a label like [IMAGE 1 near: "..."] quoting the page text next to it: use that to tell which figure belongs to which question.`;
+
 const BLANKS_RULES = `- For language questions answer in the target language with correct accents and spelling
 - Multiple choice boxes: solve the question yourself first, then check each option against your result and give its letter(s)`;
 
@@ -262,7 +264,7 @@ function buildPrompt({ mode, multi, pageText, subject, hasImages, code, json }) 
 
   // multiple choice: the letter(s) first, then the worked steps for Alt+H
   if (mode === "choice") {
-    return `You are an expert tutor. ${multi ? "Pick ALL correct options from OPTIONS for the select-all-that-apply question below." : "Pick the single correct option from OPTIONS for the question below."}${hasImages ? " Attached images are part of the question." : ""}
+    return `You are an expert tutor. ${multi ? "Pick ALL correct options from OPTIONS for the select-all-that-apply question below." : "Pick the single correct option from OPTIONS for the question below."}${hasImages ? ` Attached images are part of the question. ${IMAGES_NOTE}` : ""}
 ${rules}
 SOLVE FIRST, THEN MATCH:
 - Work the question out on your own before looking at OPTIONS, so a distractor can't steer you
@@ -277,7 +279,7 @@ ${pageText}`;
 
   // several fill-in boxes on one page (e.g. a list of vocab/translation questions)
   if (mode === "blanks") {
-    return `You are an expert tutor. The page below has several fill-in answer boxes, listed at the end under FILL-IN BOXES with the text nearest each one. Work out the correct answer for EACH box.${hasImages ? " Attached images are part of the questions." : ""}
+    return `You are an expert tutor. The page below has several fill-in answer boxes, listed at the end under FILL-IN BOXES with the text nearest each one. Work out the correct answer for EACH box.${hasImages ? ` Attached images are part of the questions. ${IMAGES_NOTE}` : ""}
 ${rules}
 ${SELF_CHECK.blanks}
 
@@ -288,7 +290,7 @@ ${pageText}`;
   }
 
   return `You are an expert tutor. Find and answer any questions in the page text below. If it has EARLIER PART sections, they are context from previous parts of the same problem; answer the CURRENT PART.
-${hasImages ? "\nImages of the charts/figures on the page are attached. Read values, labels and shapes from them; they are part of the question.\n" : ""}${rules}
+${hasImages ? `\n${IMAGES_NOTE} Read values, labels and shapes from them; they are part of the question.\n` : ""}${rules}
 ${PRECISION}
 
 ${SELF_CHECK.solve}
@@ -360,6 +362,12 @@ function jsonToLines(kind, o) {
 
 const joinText = parts => parts.filter(p => !p.thought && typeof p.text === "string").map(p => p.text).join("");
 
+// "[IMAGE 2 near: "Figure 3: speed against time"]": the page text the bookmarklet found next to the picture
+function imageLabel(i, note) {
+  const near = typeof note === "string" ? note.replace(/\s+/g, " ").replace(/"/g, "'").trim().slice(0, 160) : "";
+  return `[IMAGE ${i + 1}${near ? ` near: "${near}"` : ""}]`;
+}
+
 export default {
   async fetch(request, env) {
 
@@ -393,9 +401,12 @@ export default {
       return json({ error: "missing or wrong access key (add &k=YOUR_KEY to the bookmarklet's obs.js URL)" }, 401);
     }
 
-    const { pageText, images, mode, multi } = body;
+    const { images, mode, multi } = body;
+    const imageList = (Array.isArray(images) ? images : []).slice(0, 8);
+    let pageText = typeof body.pageText === "string" ? body.pageText : "";
 
-    if (!pageText || pageText.length < 20) {
+    // a page that is only a picture (scanned worksheet, canvas) comes with images and next to no text
+    if (pageText.length < 20 && !imageList.length) {
       return json({ error: "No page text provided" }, 400);
     }
 
@@ -403,17 +414,27 @@ export default {
       return json({ error: "GEMINI_API_KEY secret is not set in Cloudflare" }, 500);
     }
 
-    const imageParts = (await Promise.all((Array.isArray(images) ? images : []).slice(0, 8).map(imagePart))).filter(Boolean);
+    // each image goes in right after its label, numbered by its place in the request, so a picture
+    // that couldn't be fetched doesn't shift the numbers of the ones after it
+    const notes = Array.isArray(body.imageNotes) ? body.imageNotes : [];
+    const fetched = await Promise.all(imageList.map(imagePart));
+    const imageCount = fetched.filter(Boolean).length;
+    const imageParts = fetched.flatMap((part, i) => (part ? [{ text: imageLabel(i, notes[i]) }, part] : []));
+
+    if (pageText.length < 20) {
+      if (!imageCount) return json({ error: "No page text provided, and none of the images could be read" }, 400);
+      pageText = `${pageText.trim() ? `${pageText.trim()}\n` : ""}Solve the question shown in the attached image(s).`;
+    }
 
     const subject = SUBJECT_RULES[body.subject] ? body.subject : "Default";
     const kind = mode === "choice" || mode === "blanks" ? mode : "solve";
     const isChoice = kind === "choice";
-    const hasImages = imageParts.length > 0;
+    const hasImages = imageCount > 0;
 
     // Python checks the arithmetic, but only where there is arithmetic: it costs time on everything else.
     // Everything else gets a response schema, so the answer can't come back in some other layout.
     const mathy = wantsCode(subject, pageText);
-    let plan = { code: mathy, json: !mathy, budget: thinkingBudget({ pageText, mathy, imageCount: imageParts.length }) };
+    let plan = { code: mathy, json: !mathy, budget: thinkingBudget({ pageText, mathy, imageCount }) };
 
     const requestBody = p => ({
       contents: [{ parts: [{ text: buildPrompt({ mode: kind, multi, pageText, subject, hasImages, code: p.code, json: p.json }) }, ...imageParts] }],

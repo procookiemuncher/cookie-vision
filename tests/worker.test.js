@@ -262,4 +262,34 @@ test("worker: vocab stays light, multi-step math and figures get more thinking",
   assert.strictEqual(budget(twoPics), 2048);
 });
 
+// ── images ─────────────────────────────────────────────────
+test("worker: each image follows its own label, numbered by its place in the request", async () => {
+  const r = await exchange({
+    pageText: "Use the figures to answer questions 1 and 2 about the paintings.", mode: "solve", subject: "English",
+    images: [PNG, "not an image", PNG], imageNotes: ['Question 1: the "Mona Lisa"', "broken", "  Question 2:\n the   portrait "],
+  });
+  const parts = r.sent[0].contents[0].parts;
+  assert.strictEqual(parts.length, 5, "prompt + (label, image) x2; the unreadable one is skipped");
+  assert.strictEqual(parts[1].text, `[IMAGE 1 near: "Question 1: the 'Mona Lisa'"]`);
+  assert.ok(parts[2].inlineData);
+  assert.strictEqual(parts[3].text, `[IMAGE 3 near: "Question 2: the portrait"]`);
+  assert.ok(parts[4].inlineData);
+  has(r.prompt, "[IMAGE 1 near:");
+  const plain = await exchange({ ...page, images: [PNG] });
+  assert.strictEqual(plain.sent[0].contents[0].parts[1].text, "[IMAGE 1]", "old bookmarklets send no notes");
+});
+
+test("worker: image-only page (no text, a picture) is solved from the picture", async () => {
+  const r = await exchange({ pageText: "", mode: "solve", images: [PNG] });
+  assert.strictEqual(r.status, 200);
+  has(r.prompt, "Solve the question shown in the attached image");
+  const short = await exchange({ pageText: "Q3", mode: "solve", images: [PNG] });
+  has(short.prompt, "Q3\nSolve the question shown");
+  const none = await exchange({ pageText: "", mode: "solve" });
+  assert.strictEqual(none.status, 400);
+  const unreadable = await exchange({ pageText: "", mode: "solve", images: ["javascript:alert(1)"] });
+  assert.strictEqual(unreadable.status, 400);
+  assert.strictEqual(unreadable.sent.length, 0, "Gemini never called");
+});
+
 module.exports = tests;
