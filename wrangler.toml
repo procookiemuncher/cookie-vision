@@ -1,3 +1,6 @@
 name = "cookie-vision"
 main = "worker/worker.js"
 compatibility_date = "2026-01-01"
+
+# branch builds run `npx wrangler preview`, which refuses to run without this block
+[previews]
