@@ -1540,6 +1540,114 @@ Be precise.`;
     return "";
   }
 
+  // ── Answer box format hints ───────────────────────────────
+  // What the box itself says about the answer it wants: its attributes, a unit printed next to it, and
+  // rounding rules from the text around it. Without these the model types "12.5 cm" into a box that
+  // already has "cm" after it, or 12.5 where the page asked for the nearest whole number.
+  const UNIT_WORDS = new Set(("% ‰ ° °C °F $ € £ ¥ ¢ ₹ mm cm m km in ft yd mi mg g kg lb lbs oz mL ml L kL s sec ms min h hr hrs " +
+    "mph kph N kN J kJ cal kcal W kW Pa kPa atm mmHg mol M K Hz kHz V mA Ω eV units unit degrees degree percent dollars cents " +
+    "seconds minutes hours days weeks years meters metres centimeters kilometers millimeters inches feet yards miles grams " +
+    "kilograms pounds ounces liters litres milliliters gallons cups").split(" "));
+
+  // "cm²", "m/s", "%", "square units" from the start of the text after a box; "$" from the end of the text before it
+  function unitToken(text, side) {
+    const t = (text || "").trim();
+    if (side === "before") return /[$€£¥₹]$/.test(t) ? t.slice(-1) : "";
+    const m = t.match(/^((?:sq\.?|square|cu\.?|cubic)\s+)?([^\s,;:!?()]+?)(\^?[23]|[²³])?\.?(?=[\s,;:!?)]|$)/);
+    if (!m) return "";
+    if (!m[2].split("/").every(u => UNIT_WORDS.has(u) || (u.length > 2 && UNIT_WORDS.has(u.toLowerCase())))) return "";
+    // one-letter units and "in" are words or variables too ("m and n", "in the table"): only on their own
+    const alone = /^[\s.,;:!?)]*$/.test(t.slice(m[0].length));
+    if (!m[1] && !m[3] && !alone && (m[2] === "in" || /^[a-zA-Z]$/.test(m[2]))) return "";
+    return m[0].replace(/\.$/, "");
+  }
+
+  // the text printed right next to a box, from its own siblings or its wrapper's (stops at another box)
+  function besideBox(el, side) {
+    const step = side === "after" ? "nextSibling" : "previousSibling";
+    for (let n = el, depth = 0; n && depth < 3 && tagOf(n) !== "BODY"; n = n.parentElement, depth++) {
+      if (depth && n.querySelectorAll(ANSWER_BOX_SELECTOR).length > 1) break;
+      for (let s = n[step]; s; s = s[step]) {
+        if (s.nodeType === 1 && (s.matches(ANSWER_BOX_SELECTOR) || s.querySelector(ANSWER_BOX_SELECTOR))) return "";
+        const t = s.nodeType === 3 ? s.nodeValue : s.nodeType === 1 && !SKIP_TEXT_TAGS.has(tagOf(s)) ? cleanText(s) : "";
+        if (!t || !t.trim()) continue;
+        // a short <span>cm</span> or input-group addon is a label; a whole next paragraph isn't
+        if (s.nodeType === 1 && t.trim().length > 16) return "";
+        return side === "after" ? t.trim().slice(0, 24) : t.trim().slice(-24);
+      }
+    }
+    return "";
+  }
+
+  const FORMAT_RULE_RES = [
+    /\bround(?:ed|ing)?\b[^.;\n]{0,40}?\b(?:to|the)\s+(?:the\s+)?nearest\s+(?:whole(?:\s+number)?|integer|tenths?|hundredths?|thousandths?|ten-thousandths?|tens?|hundreds?|thousands?|cents?|dollars?|degrees?|percent|units?)\b/i,
+    /\b(?:nearest|closest)\s+(?:whole\s+number|integer|tenth|hundredth|thousandth|cent|degree|percent)\b/i,
+    /\b(?:\d+|one|two|three|four|five|six)\s+(?:decimal\s+places?|significant\s+(?:figures|digits)|sig\.?\s*figs?)\b/i,
+    /\b(?:in|as)\s+(?:an?\s+)?(?:simplest\s+(?:radical\s+)?form|lowest\s+terms|(?:improper|mixed|proper)\s+(?:fraction|number)|fraction|decimal|percent(?:age)?|whole\s+number|integer|scientific\s+notation|exact\s+(?:form|value|answer)|radical\s+form|terms\s+of\s+(?:π|pi)|slope[-\s]intercept\s+form|point[-\s]slope\s+form|standard\s+form|vertex\s+form|factored\s+form|interval\s+notation|set[-\s]builder\s+notation|radians|degrees)\b/i,
+    /\bdo\s+not\s+(?:round|include\s+(?:the\s+)?(?:units|commas|spaces|dollar\s+signs?|percent\s+signs?))\b/i,
+    /\binclude\s+(?:the\s+)?units\b/i,
+    /\b(?:no|without)\s+(?:units|commas|spaces)\b/i,
+    /\buse\s+(?:π|pi|g)\s*(?:=|≈)\s*[\d.]+/i,
+  ];
+
+  // "round to the nearest tenth", "as a fraction in simplest form", "2 decimal places" -> at most 3 short rules
+  function formatRules(text) {
+    const found = [];
+    for (const re of FORMAT_RULE_RES) {
+      const m = (text || "").match(re);
+      if (m) found.push(m[0].replace(/\s+/g, " ").trim());
+    }
+    const lower = found.map(f => f.toLowerCase());
+    return found.filter((f, i) => !lower.some((o, j) => j !== i && o.includes(lower[i]) && (o !== lower[i] || j < i))).slice(0, 3);
+  }
+
+  const GENERIC_HINT_RE = /^(?:(?:type|enter|write|input|add|your|an|the|answer|response|text|value|here|\.{3}|…)\s*)*$/i;
+
+  function boxHints(el, context = "") {
+    const attr = n => (el.getAttribute?.(n) || "").trim();
+    const hints = [];
+    const type = attr("type").toLowerCase();
+    if (type === "number" || /^(?:numeric|decimal)$/i.test(attr("inputmode"))) hints.push("numbers only");
+    const step = attr("step");
+    if (/^\d*\.?\d+$/.test(step) && +step > 0) {
+      const places = (step.split(".")[1] || "").length;
+      hints.push(+step === 1 ? "whole numbers (step 1)" : places ? `${places} decimal place${places > 1 ? "s" : ""} (step ${step})` : `steps of ${step}`);
+    }
+    if (attr("min") || attr("max")) hints.push(`between ${attr("min") || "…"} and ${attr("max") || "…"}`);
+    const maxLen = +attr("maxlength");
+    if (maxLen > 0 && maxLen < 10000) hints.push(`max ${maxLen} characters`);
+    if (attr("pattern")) hints.push(`must match the pattern ${attr("pattern").slice(0, 60)}`);
+    const placeholder = attr("placeholder") || attr("data-placeholder") || attr("aria-placeholder");
+    if (placeholder && !GENERIC_HINT_RE.test(placeholder)) hints.push(`placeholder "${placeholder.slice(0, 60)}"`);
+    const label = attr("aria-label") || attr("title");
+    if (label && label.length <= 80 && !GENERIC_HINT_RE.test(label) && !context.includes(label)) hints.push(`labelled "${label}"`);
+    const before = unitToken(besideBox(el, "before"), "before");
+    const after = unitToken(besideBox(el, "after"), "after");
+    if (before) hints.push(`"${before}" printed before the box`);
+    if (after) hints.push(`"${after}" printed after the box`);
+    const described = attr("aria-describedby").split(/\s+/).filter(Boolean)
+      .map(id => el.ownerDocument.getElementById(id)).filter(Boolean).map(cleanText).join(" ");
+    const rules = formatRules(`${context} ${described} ${label} ${placeholder}`);
+    if (rules.length) hints.push(`the page says: ${rules.join("; ")}`);
+    return hints.join(", ");
+  }
+
+  // one box in the FILL-IN BOXES list: kind, format hints, then the text around it
+  function boxLine(el, n, boxes) {
+    const context = boxContext(el, boxes);
+    const hints = boxHints(el, context);
+    return `BOX ${n} (${boxKind(el)}${hints ? `format: ${hints} | ` : ""}nearby text: ${context || "none"})`;
+  }
+
+  // rules written once for the whole worksheet ("Round all answers to the nearest hundredth."): only from
+  // lines that aren't some box's own text, those are already on that box's line
+  function pageRulesLine(text, boxes) {
+    const contexts = boxes.map(el => boxContext(el, boxes));
+    const loose = text.split("\n").filter(line => !contexts.some(c => c.includes(line.trim()))).join("\n");
+    const rules = formatRules(loose);
+    return rules.length ? `FORMAT RULES ON THIS PAGE: ${rules.join("; ")}\n` : "";
+  }
+
   function domOrderSort(a, b) {
     if (a === b) return 0;
     const pos = a.compareDocumentPosition(b);
@@ -1549,10 +1657,9 @@ Be precise.`;
   // Page with several fill-in boxes (e.g. a list of Spanish questions): one request, one answer per box
   async function runBlanksSolve(boxes, ctx) {
     boxes = boxes.sort(domOrderSort);
-    const list = boxes.map((el, i) => {
-      return `BOX ${i + 1} (${boxKind(el)}nearby text: ${boxContext(el, boxes) || "none"})`;
-    }).join("\n");
-    const pageText = `${ctx.text}${getPageText()}\n\nFILL-IN BOXES (top to bottom):\n${list}`;
+    const list = boxes.map((el, i) => boxLine(el, i + 1, boxes)).join("\n");
+    const text = getPageText();
+    const pageText = `${ctx.text}${text}\n\n${pageRulesLine(text, boxes)}FILL-IN BOXES (top to bottom):\n${list}`;
     const raw = await solveWithWorker(pageText, blanksPrompt, ctx.images);
     console.log("[ss] blanks reply:", JSON.stringify(raw.slice(0, 600)));
     const answers = [];
@@ -1574,9 +1681,10 @@ Be precise.`;
         const opts = it.options.map(o => `${o.letter}. ${o.text.slice(0, 80)}`).join(" ; ");
         return `BOX ${i + 1} (${it.multi ? "select all that apply, reply with comma-separated option letters" : "multiple choice, reply with the option letter only"}. question: ${groupContext(it.els, allChoiceGroups)} | OPTIONS: ${opts})`;
       }
-      return `BOX ${i + 1} (${boxKind(it.el)}nearby text: ${boxContext(it.el, allBoxEls) || "none"})`;
+      return boxLine(it.el, i + 1, allBoxEls);
     }).join("\n");
-    const raw = await solveWithWorker(`${ctx.text}${getPageText()}\n\nFILL-IN BOXES (top to bottom):\n${list}`, blanksPrompt, ctx.images);
+    const text = getPageText();
+    const raw = await solveWithWorker(`${ctx.text}${text}\n\n${pageRulesLine(text, allBoxEls)}FILL-IN BOXES (top to bottom):\n${list}`, blanksPrompt, ctx.images);
     console.log("[ss] mixed reply:", JSON.stringify(raw.slice(0, 600)));
     const picks = [], summary = [];
     for (const m of raw.matchAll(/^\s*BOX\s*(\d+)\s*[:.)-]\s*(.+)$/gim)) {
@@ -1750,6 +1858,10 @@ Be precise.`;
         show();
         return;
       }
+      // the one box Alt+T will type into: its format decides what TYPE: should look like
+      // (with one box on the page, a rounding rule anywhere on it is about that box)
+      const format = boxes.length === 1 ? boxHints(boxes[0], `${boxContext(boxes[0], boxes)}\n${pageText}`) : "";
+      if (format) pageText += `\n\nANSWER BOX FORMAT: ${format}`;
       const raw = await solveWithWorker(pageText, undefined, ctx.images, false, pageImages);
       const parsed = parseResponse(raw);
       console.log("[ss] solve reply:", JSON.stringify(raw.slice(0, 300)), "-> type:", JSON.stringify(parsed.type));

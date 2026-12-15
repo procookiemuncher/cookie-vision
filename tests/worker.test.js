@@ -409,4 +409,49 @@ test("page: snapshot pictures say which earlier part they came from", async () =
   noErrors(p);
 });
 
+// ── answer box hints ───────────────────────────────────────
+test("page: worksheet boxes carry their placeholder, step, maxlength, pattern, units and rounding rules", async () => {
+  const p = await load(`
+    <p>Round all answers to the nearest hundredth.</p>
+    <div class="row"><label for="a">1) Speed of a car that goes 100 m in 9 s:</label><input id="a" type="number" step="0.01" placeholder="0.00"> m/s</div>
+    <div class="row"><label for="b">2) Price after a 15% discount on $40:</label>$<input id="b" type="text" maxlength="6"></div>
+    <div class="row"><label for="c">3) 3 out of 8, as a decimal:</label><input id="c" type="text" pattern="[0-9.]+" aria-describedby="h3"> %<span id="h3">Use two decimal places</span></div>
+    <div class="row"><label for="d">4) Translate hola</label><input id="d" type="text" placeholder="Type your answer here"> in the box</div>`,
+    { reply: () => "BOX 1: 11.11\nBOX 2: 34.00\nBOX 3: 37.50\nBOX 4: hello" });
+  await p.press("S");
+  const t = p.last().pageText;
+  assert.strictEqual(p.last().mode, "blanks");
+  has(t, "FORMAT RULES ON THIS PAGE: Round all answers to the nearest hundredth\nFILL-IN BOXES");
+  has(t, 'BOX 1 (format: numbers only, 2 decimal places (step 0.01), placeholder "0.00", "m/s" printed after the box | nearby text:');
+  has(t, 'BOX 2 (format: max 6 characters, "$" printed before the box | nearby text:');
+  has(t, 'BOX 3 (format: must match the pattern [0-9.]+, "%" printed after the box, the page says: two decimal places; as a decimal | nearby text:');
+  has(t, "BOX 4 (nearby text: 4) Translate hola");
+  lacks(t, "Type your answer here", '"in" printed');
+  p.doc.getElementById("a").focus();
+  await p.press("T");
+  assert.strictEqual(p.doc.getElementById("a").value, "11.11");
+  noErrors(p);
+});
+
+test("page: a single answer box sends its format so TYPE fits it", async () => {
+  const p = await load(`
+    <p>A rectangle is 3.2 cm by 4.15 cm. Find its area. Round to the nearest tenth.</p>
+    <label>Area: <input id="area" type="text" placeholder="e.g. 12.5"> cm²</label>`,
+    { reply: () => "ANSWER: $13.3 \\text{ cm}^2$\nTYPE: 13.3\nSTEP: $3.2 \\times 4.15$" });
+  await p.press("S");
+  assert.strictEqual(p.last().mode, "solve");
+  has(p.last().pageText, 'ANSWER BOX FORMAT: placeholder "e.g. 12.5", "cm²" printed after the box, the page says: Round to the nearest tenth');
+  await p.press("T");
+  assert.strictEqual(p.doc.getElementById("area").value, "13.3");
+  noErrors(p);
+});
+
+test("page: a box with nothing special about it adds no format line", async () => {
+  const p = await load(`<p>Explain in a paragraph why the seasons change on Earth.</p><textarea></textarea>`,
+    { reply: () => "ANSWER: tilt\nTYPE: The axis is tilted." });
+  await p.press("S");
+  lacks(p.last().pageText, "ANSWER BOX FORMAT");
+  noErrors(p);
+});
+
 module.exports = tests;
