@@ -68,9 +68,23 @@ async function load(html, { reply = () => "ANSWER: 4\nTYPE: 4\nSTEP: x", setup, 
   const before = unhandled.length;
   win.eval(SRC);
 
+  const isBusy = () => [...doc.body.children].some(n => n.style.width === "6px" && n.style.height === "6px" && n.style.display === "block");
+  const waitIdle = async (timeout = 20000) => {
+    const deadline = Date.now() + timeout;
+    while (isBusy() && Date.now() < deadline) await sleep(20);
+    if (isBusy()) throw new Error("timed out waiting for bookmarklet idle");
+  };
+  const keyProps = (code, mods = {}) => code === "Alt"
+    ? { code: "AltLeft", key: "Alt", bubbles: true, ...mods }
+    : { code: `Key${code}`, key: code.toLowerCase(), bubbles: true, ...mods };
+  const keyDown = (code, mods = { altKey: true }) => doc.dispatchEvent(new win.KeyboardEvent("keydown", keyProps(code, mods)));
+  const keyUp = (code, mods = { altKey: true }) => doc.dispatchEvent(new win.KeyboardEvent("keyup", keyProps(code, mods)));
+
   const press = async (code, mods = { altKey: true }) => {
-    doc.dispatchEvent(new win.KeyboardEvent("keydown", { code: `Key${code}`, key: code.toLowerCase(), bubbles: true, ...mods }));
+    keyDown(code, mods);
     await sleep(120);
+    if (code === "T" && mods.altKey !== false) await waitIdle();
+    keyUp(code, mods);
   };
 
   // which page elements currently have a dash next to them
@@ -84,7 +98,7 @@ async function load(html, { reply = () => "ANSWER: 4\nTYPE: 4\nSTEP: x", setup, 
   };
 
   return {
-    win, doc, calls, clipboard, press, marked,
+    win, doc, calls, clipboard, press, keyDown, keyUp, waitIdle, isBusy, marked,
     errors: () => [...errors, ...unhandled.slice(before).map(e => e?.message || String(e))],
     last: () => calls[calls.length - 1],
     close: () => win.close(),

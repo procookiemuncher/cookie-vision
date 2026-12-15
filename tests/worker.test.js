@@ -3,7 +3,7 @@ const assert = require("assert");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
-const { load } = require("./harness");
+const { load, sleep } = require("./harness");
 
 let mod;
 async function worker() {
@@ -561,6 +561,362 @@ test("page: a table's | --- | row doesn't make a history page look like math", a
   await p.press("S");
   has(p.last().pageText, "| --- | --- | --- |");
   assert.strictEqual(p.last().subject, "History");
+  noErrors(p);
+});
+
+// ── Spanish hold-to-type simulator ─────────────────────────
+async function waitFor(fn, timeout = 10000) {
+  const deadline = Date.now() + timeout;
+  while (!fn() && Date.now() < deadline) await sleep(15);
+  if (!fn()) throw new Error("timed out in waitFor");
+}
+
+function cycleRandom(win, values) {
+  let i = 0;
+  win.Math.random = () => values[i++ % values.length];
+}
+
+test("alt+t: hold-to-type ignores repeat keydown and pauses on keyup, Alt-release, and blur before finishing", async () => {
+  const target = "¿Dónde está el niño hoy en la clase?";
+  const p = await load(`<p>Translate into Spanish.</p><input id="ans" type="text">`, {
+    reply: () => `ANSWER: ${target}\nTYPE: ${target}`,
+    setup: (win) => cycleRandom(win, [0.5]), // steady ~130ms/char without random pauses/typos
+  });
+  await p.press("S");
+  const box = p.doc.getElementById("ans");
+  box.focus();
+
+  // OS key-repeat alone must not start typing
+  p.keyDown("T", { altKey: true, repeat: true });
+  await sleep(160);
+  assert.strictEqual(box.value, "");
+  assert.strictEqual(p.isBusy(), false);
+
+  let changes = 0;
+  box.addEventListener("change", () => { changes++; });
+
+  // Hold Alt+T, send repeat keydowns while held, release T after a few chars
+  p.keyDown("T", { altKey: true });
+  assert.strictEqual(p.isBusy(), true);
+  p.keyDown("T", { altKey: true, repeat: true });
+  await waitFor(() => box.value.length >= 3);
+  p.keyUp("T", { altKey: true });
+  await p.waitIdle();
+
+  const lenAfterKeyUp = box.value.length;
+  assert.ok(lenAfterKeyUp >= 3 && lenAfterKeyUp < target.length, `expected partial value, got ${JSON.stringify(box.value)}`);
+  assert.ok(target.startsWith(box.value), `paused value ${JSON.stringify(box.value)} should be an exact prefix`);
+  assert.strictEqual(changes, 1, "change fires on pause");
+
+  // Release Alt pauses too
+  p.keyDown("T", { altKey: true });
+  await waitFor(() => box.value.length >= lenAfterKeyUp + 2);
+  p.keyUp("Alt", { altKey: false });
+  await p.waitIdle();
+  const lenAfterAltUp = box.value.length;
+  assert.ok(lenAfterAltUp >= lenAfterKeyUp + 2 && lenAfterAltUp < target.length);
+
+  // Window blur pauses too
+  p.keyDown("T", { altKey: true });
+  await waitFor(() => box.value.length >= lenAfterAltUp + 2);
+  p.win.dispatchEvent(new p.win.Event("blur"));
+  await p.waitIdle();
+  assert.ok(box.value.length >= lenAfterAltUp + 2 && box.value.length < target.length);
+  noErrors(p);
+});
+
+test("alt+t: pauses only after finishing an in-flight typo correction", async () => {
+  const target = "¿Cómo está el niño?";
+  const p = await load(`<p>Translate this Spanish question completely.</p><input id="ans" type="text">`, {
+    reply: () => `ANSWER: ${target}\nTYPE: ${target}`,
+    // First few random draws trigger missing '¿' with 1-2 char overshoot on pos 0
+    setup: (win) => cycleRandom(win, [0.02, 0.9, 0.4, 0.3]),
+  });
+  await p.press("S");
+  const box = p.doc.getElementById("ans");
+  box.focus();
+
+  let sawMistake = false;
+  box.addEventListener("input", () => {
+    if (box.value.length > 0 && !target.startsWith(box.value)) {
+      sawMistake = true;
+      // Release Alt+T right in the middle of the typo!
+      p.keyUp("T", { altKey: true });
+    }
+  });
+
+  p.keyDown("T", { altKey: true });
+  await p.waitIdle();
+  assert.ok(sawMistake, "expected a mid-typing typo to occur");
+  assert.ok(box.value.length >= 1 && box.value.length < target.length, `expected pause before completion, got ${JSON.stringify(box.value)}`);
+  assert.ok(target.startsWith(box.value), `paused box ${JSON.stringify(box.value)} must not keep an uncorrected typo`);
+  noErrors(p);
+});
+
+test("alt+t: resuming continues from paused index and syncs manual edits/deletions", async () => {
+  const target = "El niño está feliz en casa.";
+  const p = await load(`<p>Translate this sentence into Spanish.</p><input id="ans" type="text">`, {
+    reply: () => `ANSWER: ${target}\nTYPE: ${target}`,
+    setup: (win) => cycleRandom(win, [0.5]),
+  });
+  await p.press("S");
+  const box = p.doc.getElementById("ans");
+  box.focus();
+
+  p.keyDown("T", { altKey: true });
+  await waitFor(() => box.value.length >= 6);
+  p.keyUp("T", { altKey: true });
+  await p.waitIdle();
+  const paused = box.value;
+  assert.ok(paused.length >= 6 && paused.length < target.length);
+
+  // Track every input value during resume: it must never reset to "" or restart from index 0
+  const seenValues = [];
+  box.addEventListener("input", () => seenValues.push(box.value));
+
+  p.keyDown("T", { altKey: true });
+  await p.waitIdle();
+  p.keyUp("T", { altKey: true });
+
+  assert.strictEqual(box.value, target);
+  assert.ok(seenValues.length > 0);
+  assert.ok(seenValues.every(v => v.startsWith(paused)), `resumed without restarting: ${JSON.stringify(seenValues)}`);
+
+  // Now test manual deletion and manual wrong char while paused on a textarea
+  const target2 = "¿Por qué cantas hoy?";
+  const p2 = await load(`<p>Translate this second sentence into Spanish.</p><textarea id="ta"></textarea>`, {
+    reply: () => `ANSWER: ${target2}\nTYPE: ${target2}`,
+    setup: (win) => cycleRandom(win, [0.5]),
+  });
+  await p2.press("S");
+  const ta = p2.doc.getElementById("ta");
+  ta.focus();
+
+  p2.keyDown("T", { altKey: true });
+  await waitFor(() => ta.value.length >= 7);
+  p2.keyUp("T", { altKey: true });
+  await p2.waitIdle();
+
+  // Delete 2 chars and add a wrong char 'x' while paused
+  ta.value = ta.value.slice(0, -2) + "x";
+  p2.keyDown("T", { altKey: true });
+  await p2.waitIdle();
+  p2.keyUp("T", { altKey: true });
+  assert.strictEqual(ta.value, target2);
+  noErrors(p);
+  noErrors(p2);
+});
+
+test("alt+t: Spanish text in input, textarea, and contenteditable matches exact string even with typos/corrections", async () => {
+  const spanish = "¡Qué día tan útil! ¿Cómo está el niño pingüino?";
+  const randomPattern = [0.01, 0.22, 0.55, 0.04, 0.78, 0.02, 0.45, 0.88];
+
+  // 1. <input>
+  const pIn = await load(`<p>Write the complete sentence in Spanish.</p><input id="box" type="text">`, {
+    reply: () => `ANSWER: ${spanish}\nTYPE: ${spanish}`,
+    setup: (win) => cycleRandom(win, randomPattern),
+  });
+  await pIn.press("S");
+  const inp = pIn.doc.getElementById("box");
+  const inEvents = [];
+  for (const type of ["keydown", "beforeinput", "input", "keyup", "change"]) {
+    inp.addEventListener(type, e => inEvents.push({
+      type, key: e.key, inputType: e.inputType, data: e.data,
+      altKey: e.altKey, ctrlKey: e.ctrlKey, metaKey: e.metaKey, shiftKey: e.shiftKey,
+    }));
+  }
+  inp.focus();
+  await pIn.press("T");
+  assert.strictEqual(inp.value, spanish);
+  assert.ok(inEvents.some(e => e.type === "input" && e.inputType === "deleteContentBackward"), "typos/backspaces ran on <input>");
+  assert.ok(inEvents.some(e => e.type === "beforeinput" && e.inputType === "insertText"), "beforeinput fired on <input>");
+  assert.ok(inEvents.some(e => e.type === "change"), "change fired on <input>");
+  const keyEvs = inEvents.filter(e => e.type === "keydown" || e.type === "keyup");
+  assert.ok(keyEvs.every(e => e.altKey === false && e.ctrlKey === false && e.metaKey === false), "modifiers cleared on synthetic key events");
+  assert.ok(keyEvs.some(e => e.key === "Q" && e.shiftKey === true), "shiftKey true for uppercase");
+  noErrors(pIn);
+
+  // 2. <textarea>
+  const pTa = await load(`<p>Write the complete sentence in Spanish.</p><textarea id="box"></textarea>`, {
+    reply: () => `ANSWER: ${spanish}\nTYPE: ${spanish}`,
+    setup: (win) => cycleRandom(win, randomPattern),
+  });
+  await pTa.press("S");
+  const ta = pTa.doc.getElementById("box");
+  let taDeletes = 0;
+  ta.addEventListener("input", e => { if (e.inputType === "deleteContentBackward") taDeletes++; });
+  ta.focus();
+  await pTa.press("T");
+  assert.strictEqual(ta.value, spanish);
+  assert.ok(taDeletes > 0, "typos/backspaces ran on <textarea>");
+  noErrors(pTa);
+
+  // 3. contenteditable (both default fallback & execCommand path)
+  const pCe = await load(`<p>Write the complete sentence in Spanish.</p><div id="ce" contenteditable="true"></div>`, {
+    reply: () => `ANSWER: ${spanish}\nTYPE: ${spanish}`,
+    setup: (win, doc) => {
+      cycleRandom(win, randomPattern);
+      const ce = doc.getElementById("ce");
+      doc.__execCalls = [];
+      doc.execCommand = (cmd, _ui, val) => {
+        doc.__execCalls.push({ cmd, val });
+        if (cmd === "insertText") { ce.textContent += val; return true; }
+        if (cmd === "delete") { ce.textContent = Array.from(ce.textContent).slice(0, -1).join(""); return true; }
+        if (cmd === "selectAll") return true;
+        return false;
+      };
+    },
+  });
+  await pCe.press("S");
+  const ce = pCe.doc.getElementById("ce");
+  ce.focus();
+  await pCe.press("T");
+  assert.strictEqual(ce.textContent, spanish);
+  assert.ok(pCe.doc.__execCalls.some(c => c.cmd === "insertText"), "execCommand insertText used");
+  assert.ok(pCe.doc.__execCalls.some(c => c.cmd === "delete"), "execCommand delete used for corrections");
+  noErrors(pCe);
+});
+
+test("alt+t: short/math answers skip typos and MathQuill receives paced char events", async () => {
+  const p = await load(`<p>Solve this simple math problem: 2 + 2 =</p><input id="short" type="text">`, {
+    reply: () => "ANSWER: 42\nTYPE: 42",
+    setup: (win) => cycleRandom(win, [0.001]), // even extreme low random must not add typos on short/math
+  });
+  await p.press("S");
+  const box = p.doc.getElementById("short");
+  let backspaces = 0;
+  box.addEventListener("input", e => { if (e.inputType === "deleteContentBackward") backspaces++; });
+  box.focus();
+  await p.press("T");
+  assert.strictEqual(box.value, "42");
+  assert.strictEqual(backspaces, 0);
+
+  const mq = await load(`<p>Simplify the algebraic expression below:</p><span id="mq" class="mq-editable-field"><textarea id="mqta"></textarea></span>`, {
+    reply: () => "ANSWER: x^2\nTYPE: x^2",
+    setup: (win) => cycleRandom(win, [0.5]),
+  });
+  await mq.press("S");
+  const mqta = mq.doc.getElementById("mqta");
+  const evTypes = [];
+  for (const t of ["keydown", "keypress", "input", "keyup"]) {
+    mqta.addEventListener(t, () => evTypes.push(t));
+  }
+  mq.doc.getElementById("mq").focus();
+  await mq.press("T");
+  assert.strictEqual(mqta.value, "x^2");
+  has(evTypes.join(","), "keydown,keypress,input,keyup");
+  noErrors(p);
+  noErrors(mq);
+});
+
+test("solveCurrentPage resets saved typing sessions on a new Alt+S solve", async () => {
+  let answer = "Buenos días amigo";
+  const p = await load(`<p>Translate the Spanish greeting below.</p><input id="ans" type="text">`, {
+    reply: () => `ANSWER: ${answer}\nTYPE: ${answer}`,
+    setup: (win) => cycleRandom(win, [0.5]),
+  });
+  await p.press("S");
+  const box = p.doc.getElementById("ans");
+  box.focus();
+
+  p.keyDown("T", { altKey: true });
+  await waitFor(() => box.value.length >= 6);
+  p.keyUp("T", { altKey: true });
+  await p.waitIdle();
+  assert.ok(box.value.length >= 6 && box.value.length < answer.length);
+
+  // Solve again (even with same text prefix): saved session must reset and restart cleanly from index 0
+  answer = "Buenos tardes hoy";
+  await p.press("S");
+  let sawClear = false;
+  box.addEventListener("input", () => { if (box.value === "") sawClear = true; });
+  box.focus();
+  await p.press("T");
+  assert.ok(sawClear, "box should clear and restart from index 0 after a new Alt+S solve");
+  assert.strictEqual(box.value, "Buenos tardes hoy");
+  noErrors(p);
+});
+
+test("alt+t: <select> dropdowns still select immediately", async () => {
+  const p = await load(`
+    <p>Choose the Spanish word for apple.</p>
+    <select id="sel"><option value="">Choose...</option><option>manzana</option><option>naranja</option></select>`, {
+    reply: () => "BOX 1: manzana",
+  });
+  await p.press("S");
+  const sel = p.doc.getElementById("sel");
+  sel.focus();
+  p.keyDown("T", { altKey: true });
+  await sleep(15);
+  assert.strictEqual(sel.value, "manzana");
+  assert.strictEqual(p.isBusy(), false);
+  p.keyUp("T", { altKey: true });
+  noErrors(p);
+});
+
+test("alt+t: per-box sessions stay independent and contenteditable works with execCommand fallback", async () => {
+  const p = await load(`
+    <p>Answer both Spanish prompts in the boxes below.</p>
+    <div class="row"><label for="b1">1) Morning:</label><input id="b1" type="text"></div>
+    <div class="row"><label>2) Sentence:</label><div id="b2" contenteditable="true"></div></div>`, {
+    reply: () => "BOX 1: Buenos días señor\nBOX 2: ¿Cómo está la niña?",
+    setup: (win) => cycleRandom(win, [0.5]),
+  });
+  await p.press("S");
+  const b1 = p.doc.getElementById("b1");
+  const b2 = p.doc.getElementById("b2");
+
+  // Start b1, pause partway
+  b1.focus();
+  p.keyDown("T", { altKey: true });
+  await waitFor(() => b1.value.length >= 4);
+  p.keyUp("T", { altKey: true });
+  await p.waitIdle();
+  const b1Paused = b1.value;
+  assert.ok(b1Paused.length >= 4 && b1Paused.length < "Buenos días señor".length);
+
+  // Fill b2 (contenteditable without execCommand support -> DOM fallback)
+  b2.focus();
+  await p.press("T");
+  assert.strictEqual(b2.textContent, "¿Cómo está la niña?");
+
+  // Resume b1 from its own saved session without overwriting b1Paused
+  const b1Seen = [];
+  b1.addEventListener("input", () => b1Seen.push(b1.value));
+  b1.focus();
+  await p.press("T");
+  assert.strictEqual(b1.value, "Buenos días señor");
+  assert.ok(b1Seen.every(v => v.startsWith(b1Paused)));
+  noErrors(p);
+});
+
+test("alt+t: Spanish digraph speedups and punctuation pauses match timing profile", async () => {
+  const target = "de la canción, mente.";
+  const p = await load(`<p>Type the exact Spanish phrase into the answer box.</p><input id="ans" type="text">`, {
+    reply: () => `ANSWER: ${target}\nTYPE: ${target}`,
+    setup: (win) => cycleRandom(win, [0.5]),
+  });
+  await p.press("S");
+
+  // Record typing setTimeout delays while running fast (1ms)
+  const delays = [];
+  const realSetTimeout = p.win.setTimeout;
+  p.win.setTimeout = (fn, ms, ...args) => {
+    delays.push(ms);
+    return realSetTimeout(fn, 1, ...args);
+  };
+
+  const box = p.doc.getElementById("ans");
+  box.focus();
+  await p.press("T");
+  assert.strictEqual(box.value, target);
+  // First 19 transitions correspond to chars 0..19 of "de la canción, mente."
+  // Index 1 ('e' in "de"), 4 ('a' in "la"), 10-12 ('i','ó','n' in "ción"), 16-19 ('e','n','t','e' in "mente") are fast (50-85ms)
+  assert.ok(delays[1] >= 50 && delays[1] <= 85, `expected digraph 'de' speedup in 50..85ms, got ${delays[1]}`);
+  assert.ok(delays[4] >= 50 && delays[4] <= 85, `expected digraph 'la' speedup in 50..85ms, got ${delays[4]}`);
+  assert.ok(delays[10] >= 50 && delays[10] <= 85, `expected 'ción' speedup in 50..85ms, got ${delays[10]}`);
+  // Index 14 (' ' right after ',') includes 200-420ms punctuation pause + base
+  assert.ok(delays[14] >= 285 && delays[14] <= 600, `expected punctuation pause after ',' >= 285ms, got ${delays[14]}`);
   noErrors(p);
 });
 

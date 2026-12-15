@@ -9,7 +9,7 @@
 //  Ctrl+N / Alt+N → Next step (once revealed)
 //  Alt+B → Back a step
 //  Alt+V → Toggle show/hide
-//  Alt+T → Type the answer into the nearest fill-in box (or copy if none)
+//  Alt+T → Hold to type the answer into the nearest fill-in box (or copy if none)
 //  Ctrl+T / Control+T / Alt+C → Copy the answer to clipboard (FRQ)
 //  Paste an image on the page → Add screenshot as snapshot for Alt+S
 // ============================================================
@@ -225,6 +225,12 @@ STEP: [reasoning 2]`
   let typeAnswer = "";
   let lastAnswer = "";
   let boxAnswers = new Map(); // answer box element -> what to type (pages with several fill-in boxes)
+  let typingSessions = new WeakMap(); // box element -> { text, index } for pause & resume
+  let isHolding = false;
+  let typingTask = null;
+  let pendingRestart = false;
+  let activeWake = null;
+  const ownEvents = new WeakSet();
 
   // ── Visibility ────────────────────────────────────────────
   function show() {
@@ -246,6 +252,8 @@ STEP: [reasoning 2]`
   }
 
   function clearStepsAndHide() {
+    pauseHold();
+    typingSessions = new WeakMap();
     steps = []; workStart = 0; currentStep = 0; stepsRevealed = false; typeAnswer = ""; lastAnswer = ""; boxAnswers = new Map();
     elStep.innerHTML = "";
     elCounter.textContent = "";
@@ -1420,7 +1428,14 @@ Be precise.`;
   }
 
   // essay-style boxes want a written response, not a one-word fill-in
-  const isLongForm = el => tagOf(el) === "TEXTAREA" || (el.isContentEditable && !el.closest(".mq-editable-field,.cm-content"));
+  const isContentEditableEl = el => {
+    if (!el) return false;
+    if (el.isContentEditable) return true;
+    const ce = el.getAttribute?.("contenteditable");
+    return ce !== null && ce !== undefined && ce.toLowerCase() !== "false";
+  };
+  const isRichTextBox = el => isContentEditableEl(el) || (el.getAttribute?.("role") === "textbox" && !/^(INPUT|TEXTAREA)$/.test(tagOf(el)));
+  const isLongForm = el => tagOf(el) === "TEXTAREA" || (isContentEditableEl(el) && !el.closest(".mq-editable-field,.cm-content"));
 
   function distFromCenter(el) {
     const win = el.ownerDocument.defaultView;
@@ -1458,19 +1473,552 @@ Be precise.`;
     setter ? setter.call(el, value) : (el.value = value);
   }
 
-  // Types char-by-char with real keyboard events, for inputs that ignore a plain .value set
-  async function simulateTyping(el, text) {
-    setNativeValue(el, "");
-    el.dispatchEvent(new Event("input", { bubbles: true }));
-    for (const ch of text) {
-      const opts = { key: ch, bubbles: true, cancelable: true };
-      el.dispatchEvent(new KeyboardEvent("keydown", opts));
-      el.dispatchEvent(new KeyboardEvent("keypress", opts));
-      setNativeValue(el, el.value + ch);
-      el.dispatchEvent(new Event("input", { bubbles: true }));
-      el.dispatchEvent(new KeyboardEvent("keyup", opts));
+  // ── Spanish-tailored hold-to-type simulator ───────────────
+  const sleep = ms => new Promise(r => setTimeout(r, ms));
+  const randRange = (min, max) => min + Math.random() * (max - min);
+  const randBell = (min, max) => (randRange(min, max) + randRange(min, max)) / 2;
+  const randInt = (min, max) => Math.floor(randRange(min, max + 1));
+
+  function waitHold(ms) {
+    if (!isHolding) return Promise.resolve();
+    return new Promise(resolve => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        if (activeWake === cancel) activeWake = null;
+        clearTimeout(timer);
+        resolve();
+      };
+      const cancel = () => finish();
+      const timer = setTimeout(finish, ms);
+      activeWake = cancel;
+    });
+  }
+
+  function pauseHold() {
+    isHolding = false;
+    pendingRestart = false;
+    if (activeWake) {
+      const wake = activeWake;
+      activeWake = null;
+      wake();
     }
-    el.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+
+  const ACCENT_BASE = {
+    á: "a", é: "e", í: "i", ó: "o", ú: "u", ü: "u", ñ: "n",
+    Á: "A", É: "E", Í: "I", Ó: "O", Ú: "U", Ü: "U", Ñ: "N"
+  };
+  const QWERTY_NEIGHBORS = {
+    q: "wa", w: "qeas", e: "wrsd", r: "etdf", t: "ryfg", y: "tugh", u: "yihj", i: "uojk", o: "ipklñ", p: "olñ",
+    a: "qwsz", s: "wedxza", d: "erfcxs", f: "rtgvcd", g: "tyhbvf", h: "yujnbg", j: "uikmnh", k: "iolmj", l: "opkñ", "ñ": "lpo",
+    z: "asx", x: "zsdc", c: "xdfv", v: "cfgb", b: "vghn", n: "bhjm", m: "njk"
+  };
+  const FAST_BIGRAMS = new Set(["de", "la", "el", "en", "es", "qu", "ue", "ar", "er", "or", "ll", "rr", "ch"]);
+  const SHIFTED_CHARS = new Set('~!@#$%^&*()_+{}|:"<>?¿'.split(""));
+  const CODE_MAP = {
+    " ": "Space", "\n": "Enter", ",": "Comma", ".": "Period", "/": "Slash", ";": "Semicolon",
+    "'": "Quote", "-": "Minus", "=": "Equal", "[": "BracketLeft", "]": "BracketRight", "\\": "Backslash",
+    "`": "Backquote", "¿": "Equal", "¡": "Equal", "?": "Slash", "!": "Digit1"
+  };
+  const MATH_TOKENS = new Set([
+    "sqrt", "sin", "cos", "tan", "csc", "sec", "cot", "log", "ln", "exp", "abs", "lim", "pi",
+    "infinity", "cm", "mm", "km", "kg", "mg", "ml", "hr", "hrs", "min", "sec", "mph", "kph", "and", "or", "none"
+  ]);
+
+  function isMathOrShortAnswer(text) {
+    const t = (text || "").trim();
+    if (t.length <= 6) return true;
+    const words = t.match(/[a-zA-ZáéíóúüñÁÉÍÓÚÜÑ]{2,}/g) || [];
+    const realWords = words.filter(w => !MATH_TOKENS.has(w.toLowerCase()));
+    if (realWords.length === 0) return true;
+    if (/[=+\-*/^<>]/.test(t) && /\d/.test(t) && realWords.length <= 1) return true;
+    return false;
+  }
+
+  function isRestrictedInput(el) {
+    if (el.classList?.contains("mq-editable-field")) return true;
+    if (tagOf(el) !== "INPUT") return false;
+    const t = (el.type || "text").toLowerCase();
+    return /^(number|tel|email|url)$/.test(t) || Boolean(el.getAttribute("pattern"));
+  }
+
+  function keyInfo(ch) {
+    if (ch === "Backspace") return { key: "Backspace", code: "Backspace", keyCode: 8, which: 8, shiftKey: false };
+    if (ch === "\n") return { key: "Enter", code: "Enter", keyCode: 13, which: 13, shiftKey: false };
+    const isUpper = ch !== ch.toLowerCase() && ch === ch.toUpperCase();
+    const shiftKey = isUpper || SHIFTED_CHARS.has(ch);
+    const base = ACCENT_BASE[ch] || ch;
+    let code = CODE_MAP[ch] || "";
+    if (!code) {
+      if (/^[a-zA-Z]$/.test(base)) code = "Key" + base.toUpperCase();
+      else if (/^[0-9]$/.test(base)) code = "Digit" + base;
+    }
+    if (ch === "ñ" || ch === "Ñ") code = "Semicolon";
+    const kc = ch === " " ? 32 : /^[a-zA-Z0-9]$/.test(base) ? base.toUpperCase().charCodeAt(0) : ch.charCodeAt(0);
+    return { key: ch, code, keyCode: kc, which: kc, shiftKey };
+  }
+
+  function dispatchKey(el, type, info) {
+    const win = el.ownerDocument.defaultView || window;
+    const ev = new win.KeyboardEvent(type, {
+      key: info.key, code: info.code, keyCode: info.keyCode, which: info.which,
+      shiftKey: info.shiftKey, altKey: false, ctrlKey: false, metaKey: false,
+      bubbles: true, cancelable: true, view: win
+    });
+    ownEvents.add(ev);
+    el.dispatchEvent(ev);
+  }
+
+  function makeInputEvent(win, type, inputType, data, cancelable) {
+    if (typeof win.InputEvent === "function") {
+      return new win.InputEvent(type, { bubbles: true, cancelable, inputType, data, view: win });
+    }
+    const ev = new win.Event(type, { bubbles: true, cancelable });
+    ev.inputType = inputType;
+    ev.data = data;
+    return ev;
+  }
+
+  function nextCharAt(text, idx) {
+    const cp = text.codePointAt(idx);
+    return cp === undefined ? "" : String.fromCodePoint(cp);
+  }
+
+  function sliceLastCodePoint(str) {
+    const arr = Array.from(str);
+    arr.pop();
+    return arr.join("");
+  }
+
+  function placeCaretAtEnd(el) {
+    const doc = el.ownerDocument, win = doc.defaultView || window;
+    const sel = win.getSelection?.();
+    if (!sel) return;
+    try {
+      const range = doc.createRange();
+      range.selectNodeContents(el);
+      range.collapse(false);
+      sel.removeAllRanges();
+      sel.addRange(range);
+    } catch (_) {}
+  }
+
+  function getRichBoxText(el) {
+    if (!el.querySelector?.("br,div,p")) return (el.textContent || "").replace(/\u00A0/g, " ");
+    let out = "";
+    const walk = n => {
+      if (n.nodeType === 3) { out += n.nodeValue; return; }
+      if (n.nodeType !== 1) return;
+      const tag = tagOf(n);
+      if (tag === "BR") { out += "\n"; return; }
+      const isBlock = (tag === "DIV" || tag === "P") && n !== el;
+      if (isBlock && out && !out.endsWith("\n")) out += "\n";
+      for (const c of n.childNodes) walk(c);
+    };
+    walk(el);
+    return out.replace(/\u00A0/g, " ");
+  }
+
+  function deleteLastCharInRichBox(el) {
+    const nodes = [];
+    const walk = n => {
+      if (n.nodeType === 3 && n.nodeValue.length) nodes.push(n);
+      else if (n.nodeType === 1) {
+        if (tagOf(n) === "BR") nodes.push(n);
+        else for (const c of n.childNodes) walk(c);
+      }
+    };
+    walk(el);
+    const last = nodes.pop();
+    if (!last) return;
+    if (last.nodeType === 1) { last.remove(); return; }
+    last.nodeValue = sliceLastCodePoint(last.nodeValue);
+    if (!last.nodeValue && last.parentNode) last.remove();
+  }
+
+  function getBoxText(el) {
+    if (el.classList?.contains("mq-editable-field")) return "";
+    if (isRichTextBox(el)) return getRichBoxText(el);
+    return el.value ?? "";
+  }
+
+  function longestMatchingPrefix(cur, target) {
+    const a = Array.from(cur), b = Array.from(target);
+    const len = Math.min(a.length, b.length);
+    let utf16 = 0;
+    for (let i = 0; i < len; i++) {
+      if (a[i] !== b[i]) break;
+      utf16 += b[i].length;
+    }
+    return utf16;
+  }
+
+  function hasBoxFocus(box, focusTarget = box) {
+    const doc = box.ownerDocument, active = doc.activeElement;
+    if (!active) return false;
+    if (active === box || active === focusTarget || box.contains(active)) return true;
+    const rootNode = focusTarget.getRootNode?.();
+    if (rootNode && rootNode !== doc && rootNode.activeElement) {
+      return rootNode.activeElement === box || rootNode.activeElement === focusTarget || box.contains(rootNode.activeElement);
+    }
+    return false;
+  }
+
+  function stepInputChar(el, ch, state) {
+    const doc = el.ownerDocument, win = doc.defaultView || window;
+    const isDel = ch === "Backspace";
+    const isNum = tagOf(el) === "INPUT" && (el.type || "").toLowerCase() === "number";
+    const info = keyInfo(ch);
+    dispatchKey(el, "keydown", info);
+    el.dispatchEvent(makeInputEvent(win, "beforeinput", isDel ? "deleteContentBackward" : "insertText", isDel ? null : ch, true));
+    if (isNum) {
+      state.buf = isDel ? sliceLastCodePoint(state.buf) : state.buf + ch;
+      setNativeValue(el, state.buf);
+    } else {
+      const val = el.value ?? "";
+      let start = val.length, end = val.length;
+      try {
+        if (typeof el.selectionStart === "number") start = el.selectionStart;
+        if (typeof el.selectionEnd === "number") end = el.selectionEnd;
+      } catch (_) {}
+      let nextVal = val, caret = start;
+      if (isDel) {
+        if (start !== end) {
+          nextVal = val.slice(0, start) + val.slice(end);
+          caret = start;
+        } else if (start > 0) {
+          const before = Array.from(val.slice(0, start));
+          const removed = before.pop() || "";
+          nextVal = before.join("") + val.slice(start);
+          caret = start - removed.length;
+        }
+      } else {
+        nextVal = val.slice(0, start) + ch + val.slice(end);
+        caret = start + ch.length;
+      }
+      setNativeValue(el, nextVal);
+      try { el.setSelectionRange(caret, caret); } catch (_) {}
+      state.buf = nextVal;
+    }
+    el.dispatchEvent(makeInputEvent(win, "input", isDel ? "deleteContentBackward" : "insertText", isDel ? null : ch, false));
+    dispatchKey(el, "keyup", info);
+  }
+
+  function stepRichChar(el, ch) {
+    const doc = el.ownerDocument, win = doc.defaultView || window;
+    const isDel = ch === "Backspace";
+    const info = keyInfo(ch);
+    dispatchKey(el, "keydown", info);
+    let ok = false;
+    try { ok = Boolean(doc.execCommand?.(isDel ? "delete" : "insertText", false, isDel ? null : ch)); } catch (_) {}
+    if (!ok) {
+      el.dispatchEvent(makeInputEvent(win, "beforeinput", isDel ? "deleteContentBackward" : "insertText", isDel ? null : ch, true));
+      if (isDel) deleteLastCharInRichBox(el);
+      else if (el.lastChild && el.lastChild.nodeType === 3) el.lastChild.nodeValue += ch;
+      else el.appendChild(doc.createTextNode(ch));
+      placeCaretAtEnd(el);
+      el.dispatchEvent(makeInputEvent(win, "input", isDel ? "deleteContentBackward" : "insertText", isDel ? null : ch, false));
+    }
+    dispatchKey(el, "keyup", info);
+  }
+
+  function stepMathQuillChar(inner, ch) {
+    const win = inner.ownerDocument.defaultView || window;
+    const isDel = ch === "Backspace";
+    const info = keyInfo(ch);
+    dispatchKey(inner, "keydown", info);
+    if (!isDel) dispatchKey(inner, "keypress", info);
+    if (/^(INPUT|TEXTAREA)$/.test(inner.tagName)) {
+      const val = inner.value ?? "";
+      setNativeValue(inner, isDel ? sliceLastCodePoint(val) : val + ch);
+    }
+    inner.dispatchEvent(makeInputEvent(win, "input", isDel ? "deleteContentBackward" : "insertText", isDel ? null : ch, false));
+    dispatchKey(inner, "keyup", info);
+  }
+
+  function emitCharStep(box, focusTarget, ch, state) {
+    if (box.classList?.contains("mq-editable-field")) stepMathQuillChar(focusTarget, ch);
+    else if (isRichTextBox(box)) stepRichChar(box, ch);
+    else stepInputChar(box, ch, state);
+  }
+
+  function buildFastSet(text) {
+    const fast = new Set();
+    const lower = text.toLowerCase();
+    for (let i = 1; i < lower.length; i++) {
+      if (FAST_BIGRAMS.has(lower.slice(i - 1, i + 1))) fast.add(i);
+    }
+    for (const m of lower.matchAll(/ción|mente/g)) {
+      for (let j = 1; j < m[0].length; j++) fast.add(m.index + j);
+    }
+    return fast;
+  }
+
+  function charDelay(text, idx, prevCh, ch, fastSet) {
+    if (idx === 0) return randRange(30, 75);
+    let pause = 0;
+    if (prevCh && /[,.;?!\n]/.test(prevCh)) {
+      pause += randBell(200, 420);
+    } else if (prevCh === " " && idx > 1 && !/[,.;?!\n]/.test(text[idx - 2] || "") && text.length > 12 && Math.random() < 0.12) {
+      pause += randBell(400, 900);
+    }
+    const isUpper = ch !== ch.toLowerCase() && ch === ch.toUpperCase();
+    const isDigit = /^[0-9]$/.test(ch);
+    const isSymbol = !isUpper && !isDigit && !/^[a-záéíóúüñ\s]$/.test(ch);
+    if (isUpper) pause += randRange(35, 95);
+    else if (isDigit) pause += randRange(45, 110);
+    else if (isSymbol) pause += randRange(45, 115);
+    else if (ACCENT_BASE[ch] && !fastSet.has(idx)) pause += randRange(25, 70);
+
+    const base = (!pause && fastSet.has(idx) && !isUpper) ? randBell(50, 85) : randBell(85, 175);
+    return base + pause;
+  }
+
+  function overshootChars(text, startPos, maxCount, maxAllowed) {
+    const out = [];
+    let p = startPos;
+    while (out.length < maxCount && p < text.length && p < maxAllowed) {
+      const c = nextCharAt(text, p);
+      if (!c || c.length > 1 || c === "\n") break;
+      out.push(c);
+      p += c.length;
+    }
+    return out;
+  }
+
+  function planMistakeAt(text, pos, maxAllowed) {
+    const ch = nextCharAt(text, pos);
+    if (!ch || ch.length > 1) return null;
+    const remaining = maxAllowed - pos;
+    if (remaining < 1) return null;
+
+    // 1. Spanish accent / ñ slip
+    if (ACCENT_BASE[ch] && Math.random() < 0.16) {
+      const extra = overshootChars(text, pos + 1, Math.min(randInt(0, 2), remaining - 1), maxAllowed);
+      return { wrong: [ACCENT_BASE[ch], ...extra], correct: [ch], spanLen: 1 };
+    }
+
+    // 2. ¿ / ¡ and comma/punctuation slips
+    if ((ch === "¿" || ch === "¡") && Math.random() < 0.14) {
+      const extra = overshootChars(text, pos + 1, Math.min(randInt(1, 2), remaining), maxAllowed);
+      if (extra.length) return { wrong: extra, correct: [ch], spanLen: 1 };
+    }
+    if (ch === "," && pos > 0 && !(/\d/.test(text[pos - 1]) && /\d/.test(text[pos + 1] || "")) && Math.random() < 0.12) {
+      if (Math.random() < 0.5) {
+        const extra = overshootChars(text, pos + 1, Math.min(randInt(0, 1), remaining - 1), maxAllowed);
+        return { wrong: [".", ...extra], correct: [","], spanLen: 1 };
+      }
+      const extra = overshootChars(text, pos + 1, Math.min(randInt(1, 2), remaining), maxAllowed);
+      if (extra.length) return { wrong: extra, correct: [","], spanLen: 1 };
+    }
+
+    // 3. Capitalization slips (sentence-start miss or held Shift e.g. EStá)
+    const isUpper = /[A-ZÁÉÍÓÚÜÑ]/.test(ch);
+    const isLower = /[a-záéíóúüñ]/.test(ch);
+    if (isUpper && (pos === 0 || /(?:[.?!]\s|[¿¡\n])$/.test(text.slice(0, pos))) && Math.random() < 0.10) {
+      const extra = overshootChars(text, pos + 1, Math.min(randInt(0, 1), remaining - 1), maxAllowed);
+      return { wrong: [ch.toLowerCase(), ...extra], correct: [ch], spanLen: 1 };
+    }
+    if (isLower && pos > 0 && /[A-ZÁÉÍÓÚÜÑ]/.test(text[pos - 1]) && Math.random() < 0.10) {
+      const extra = overshootChars(text, pos + 1, Math.min(randInt(0, 1), remaining - 1), maxAllowed);
+      return { wrong: [ch.toUpperCase(), ...extra], correct: [ch], spanLen: 1 };
+    }
+
+    // 4. Letter transposition (e.g. uq -> qu, ed -> de)
+    if (pos + 1 < text.length && remaining >= 2) {
+      const nextCh = nextCharAt(text, pos + 1);
+      if (nextCh && nextCh.length === 1 && /[a-záéíóúüñA-ZÁÉÍÓÚÜÑ]/.test(ch) && /[a-záéíóúüñA-ZÁÉÍÓÚÜÑ]/.test(nextCh)
+          && ch.toLowerCase() !== nextCh.toLowerCase() && Math.random() < 0.035) {
+        return { wrong: [nextCh, ch], correct: [ch, nextCh], spanLen: 2 };
+      }
+    }
+
+    // 5. Adjacent QWERTY + ñ typo
+    const baseLower = (ACCENT_BASE[ch] || ch).toLowerCase();
+    const neighbors = QWERTY_NEIGHBORS[baseLower];
+    if (neighbors && Math.random() < 0.045) {
+      let nCh = neighbors[randInt(0, neighbors.length - 1)];
+      if (isUpper) nCh = nCh.toUpperCase();
+      const extra = overshootChars(text, pos + 1, Math.min(randInt(0, 2), remaining - 1), maxAllowed);
+      return { wrong: [nCh, ...extra], correct: [ch], spanLen: 1 };
+    }
+
+    return null;
+  }
+
+  function clearBoxContent(box, isRich) {
+    const doc = box.ownerDocument, win = doc.defaultView || window;
+    if (isRich) {
+      let ok = false;
+      try {
+        doc.execCommand?.("selectAll", false, null);
+        ok = Boolean(doc.execCommand?.("delete", false, null));
+      } catch (_) {}
+      if (!ok || getRichBoxText(box) !== "") {
+        box.textContent = "";
+        box.dispatchEvent(makeInputEvent(win, "input", "deleteContentBackward", null, false));
+      }
+      return;
+    }
+    setNativeValue(box, "");
+    box.dispatchEvent(makeInputEvent(win, "input", "deleteContentBackward", null, false));
+  }
+
+  async function syncBoxSession(box, focusTarget, text, state, isMq, isRich, stillFocused) {
+    const session = typingSessions.get(box);
+    const win = box.ownerDocument.defaultView || window;
+    let changed = false;
+
+    if (!session || session.text !== text) {
+      if (!isMq && getBoxText(box) !== "") {
+        clearBoxContent(box, isRich);
+        changed = true;
+      }
+      return { index: 0, changed };
+    }
+    if (isMq) return { index: session.index, changed: false };
+
+    const cur = getBoxText(box);
+    const lcp = longestMatchingPrefix(cur, text);
+    const tail = Array.from(cur.slice(lcp));
+    if (!tail.length) return { index: lcp, changed: false };
+
+    if (tail.length <= 12) {
+      if (isRich) placeCaretAtEnd(box);
+      else try { const len = (box.value ?? "").length; box.setSelectionRange(len, len); } catch (_) {}
+      state.buf = cur;
+      for (let i = 0; i < tail.length; i++) {
+        if (!isHolding || !stillFocused()) break;
+        await waitHold(randBell(65, 115));
+        if (!isHolding || !stillFocused()) break;
+        emitCharStep(box, focusTarget, "Backspace", state);
+        changed = true;
+      }
+      return { index: longestMatchingPrefix(getBoxText(box), text), changed };
+    }
+
+    const clean = text.slice(0, lcp);
+    if (isRich) { box.textContent = clean; placeCaretAtEnd(box); }
+    else setNativeValue(box, clean);
+    box.dispatchEvent(makeInputEvent(win, "input", "deleteContentBackward", null, false));
+    return { index: lcp, changed: true };
+  }
+
+  async function executeMistake(box, focusTarget, text, index, prevCh, mistake, fastSet, state, stillFocused) {
+    await waitHold(charDelay(text, index, prevCh, mistake.wrong[0], fastSet));
+    if (!isHolding || !stillFocused()) return false;
+    emitCharStep(box, focusTarget, mistake.wrong[0], state);
+    let prev = mistake.wrong[0];
+    for (let i = 1; i < mistake.wrong.length; i++) {
+      if (!box.isConnected) return true;
+      await sleep(charDelay(text, index + i, prev, mistake.wrong[i], fastSet));
+      if (!box.isConnected) return true;
+      emitCharStep(box, focusTarget, mistake.wrong[i], state);
+      prev = mistake.wrong[i];
+    }
+    // Pause briefly to "notice" the typo before backspacing
+    await sleep(randRange(180, 350));
+    for (let i = 0; i < mistake.wrong.length; i++) {
+      if (!box.isConnected) return true;
+      await sleep(randRange(65, 115));
+      if (!box.isConnected) return true;
+      emitCharStep(box, focusTarget, "Backspace", state);
+    }
+    prev = prevCh;
+    for (let i = 0; i < mistake.correct.length; i++) {
+      if (!box.isConnected) return true;
+      await sleep(randBell(80, 145));
+      if (!box.isConnected) return true;
+      emitCharStep(box, focusTarget, mistake.correct[i], state);
+      prev = mistake.correct[i];
+    }
+    return true;
+  }
+
+  async function typeAnswerIntoBox(box, text) {
+    const doc = box.ownerDocument, win = doc.defaultView || window;
+    const isMq = Boolean(box.classList?.contains("mq-editable-field"));
+    const isRich = !isMq && isRichTextBox(box);
+    const focusTarget = isMq ? (box.querySelector("textarea") || box) : box;
+    focusTarget.focus();
+
+    const startActive = doc.activeElement;
+    const trackFocus = hasBoxFocus(box, focusTarget);
+    const stillFocused = () => box.isConnected && (trackFocus ? hasBoxFocus(box, focusTarget) : doc.activeElement === startActive);
+    const onBlurCheck = () => {
+      if (!stillFocused() && activeWake) { const w = activeWake; activeWake = null; w(); }
+    };
+    if (doc !== document) {
+      doc.addEventListener("keyup", onDocKeyUp, true);
+      win?.addEventListener("blur", pauseHold);
+    }
+    focusTarget.addEventListener("blur", onBlurCheck);
+
+    const state = { buf: "" };
+    let changed = false;
+
+    try {
+      const synced = await syncBoxSession(box, focusTarget, text, state, isMq, isRich, stillFocused);
+      let index = synced.index;
+      changed = synced.changed;
+
+      if (!isMq) {
+        if (isRich) placeCaretAtEnd(box);
+        else {
+          state.buf = box.value ?? "";
+          try { const len = state.buf.length; box.setSelectionRange(len, len); } catch (_) {}
+        }
+      }
+      if (index >= text.length) {
+        typingSessions.delete(box);
+        pendingRestart = false;
+        return;
+      }
+
+      const fastSet = buildFastSet(text);
+      const allowTypos = !isMathOrShortAnswer(text) && !isRestrictedInput(box);
+      const rawMax = /^(INPUT|TEXTAREA)$/.test(tagOf(box)) ? box.maxLength : -1;
+      const maxAllowed = typeof rawMax === "number" && rawMax > 0 ? rawMax : Infinity;
+      let cooldown = 0;
+
+      while (index < text.length && isHolding && stillFocused()) {
+        pendingRestart = false;
+        const ch = nextCharAt(text, index);
+        const prevCh = index > 0 ? text[index - 1] : "";
+        const mistake = (allowTypos && cooldown <= 0) ? planMistakeAt(text, index, maxAllowed) : null;
+
+        if (mistake) {
+          const ran = await executeMistake(box, focusTarget, text, index, prevCh, mistake, fastSet, state, stillFocused);
+          if (!ran) break;
+          changed = true;
+          if (!box.isConnected) return;
+          index += mistake.spanLen;
+          cooldown = randInt(8, 14);
+        } else {
+          await waitHold(charDelay(text, index, prevCh, ch, fastSet));
+          if (!isHolding || !stillFocused()) break;
+          emitCharStep(box, focusTarget, ch, state);
+          changed = true;
+          index += ch.length;
+          if (cooldown > 0) cooldown--;
+        }
+        typingSessions.set(box, { text, index });
+      }
+
+      if (index >= text.length) typingSessions.delete(box);
+      else typingSessions.set(box, { text, index });
+    } finally {
+      focusTarget.removeEventListener("blur", onBlurCheck);
+      if (doc !== document) {
+        doc.removeEventListener("keyup", onDocKeyUp, true);
+        win?.removeEventListener("blur", pauseHold);
+      }
+      if (changed && !isRich && box.isConnected) {
+        (isMq ? focusTarget : box).dispatchEvent(new win.Event("change", { bubbles: true }));
+      }
+    }
   }
 
   // The dropdown option that matches the model's reply. Blank and "Choose…" placeholders never match,
@@ -1529,7 +2077,7 @@ Be precise.`;
       el.dispatchEvent(new Event("change", { bubbles: true }));
       return true;
     }
-    if (el.getAttribute("role") === "combobox" && !/^(INPUT|TEXTAREA)$/.test(el.tagName) && !el.isContentEditable) {
+    if (el.getAttribute("role") === "combobox" && !/^(INPUT|TEXTAREA)$/.test(el.tagName) && !isContentEditableEl(el)) {
       return fillCombobox(el, text);
     }
     if (el.tagName === "MATH-FIELD") {
@@ -1539,25 +2087,7 @@ Be precise.`;
       el.dispatchEvent(new Event("change", { bubbles: true }));
       return;
     }
-    if (el.classList?.contains("mq-editable-field")) {
-      const inner = el.querySelector("textarea") || el;
-      inner.focus();
-      await simulateTyping(inner, text);
-      return;
-    }
-    el.focus();
-    if (el.isContentEditable) {
-      document.execCommand("selectAll", false, null);
-      document.execCommand("insertText", false, text);
-      el.dispatchEvent(new Event("input", { bubbles: true }));
-      return;
-    }
-    setNativeValue(el, text);
-    el.dispatchEvent(new Event("input", { bubbles: true }));
-    el.dispatchEvent(new Event("change", { bubbles: true }));
-    // a controlled component that ignores the native setter will have reverted this
-    await new Promise(r => setTimeout(r, 30));
-    if (el.value !== text) await simulateTyping(el, text);
+    await typeAnswerIntoBox(el, text);
   }
 
   async function copyText(text) {
@@ -1617,6 +2147,16 @@ Be precise.`;
       console.log("[ss] alt+t: couldn't type into that box, copying instead", e);
       if (await copyText(text)) flashCopied();
     } finally { setBusy(false); }
+  }
+
+  function startHoldType() {
+    isHolding = true;
+    if (typingTask) { pendingRestart = true; return; }
+    pendingRestart = false;
+    typingTask = runTypeAnswer().finally(() => {
+      typingTask = null;
+      if (pendingRestart && isHolding) startHoldType();
+    });
   }
 
   function selectOptionsText(el) {
@@ -1849,6 +2389,8 @@ Be precise.`;
   }
 
   async function solveCurrentPage() {
+    pauseHold();
+    typingSessions = new WeakMap();
     clearChoiceMarks();
     steps = []; workStart = 0; currentStep = 0; stepsRevealed = false; typeAnswer = ""; lastAnswer = ""; boxAnswers = new Map();
     hide();
@@ -1998,9 +2540,18 @@ Be precise.`;
   });
 
   // ── Keys ──────────────────────────────────────────────────
+  const keyLetter = e => /^Key[A-Z]$/.test(e.code || "") ? e.code.slice(3).toLowerCase() : (e.key || "").toLowerCase();
+  const isAltKeyEvent = e => e.key === "Alt" || e.key === "AltGraph" || /^Alt/.test(e.code || "");
+
+  function onDocKeyUp(e) {
+    if (ownEvents.has(e) || !isHolding) return;
+    if (keyLetter(e) === "t" || isAltKeyEvent(e) || !e.altKey) pauseHold();
+  }
+
   document.addEventListener("keydown", (e) => {
+    if (ownEvents.has(e)) return;
     // use the physical key so mac option+letter (which types ß, ∂, etc) still works
-    const k = /^Key[A-Z]$/.test(e.code) ? e.code.slice(3).toLowerCase() : e.key.toLowerCase();
+    const k = keyLetter(e);
     if (e.ctrlKey && !e.altKey && !e.metaKey && k === "n") { e.preventDefault(); nextStep(); return; }
     if (e.ctrlKey && !e.altKey && !e.metaKey && k === "t") { e.preventDefault(); runCopyAnswer(); return; }
     if (!e.altKey) return;
@@ -2010,8 +2561,10 @@ Be precise.`;
     if (k === "b") { e.preventDefault(); prevStep(); }
     if (k === "v") { e.preventDefault(); toggleVisible(); }
     if (k === "h") { e.preventDefault(); steps.length ? toggleSteps() : toggleVisible(); }
-    if (k === "t") { e.preventDefault(); runTypeAnswer(); }
+    if (k === "t") { e.preventDefault(); if (e.repeat) return; startHoldType(); }
     if (k === "c") { e.preventDefault(); runCopyAnswer(); }
   });
+  document.addEventListener("keyup", onDocKeyUp, true);
+  window.addEventListener("blur", pauseHold);
 
 })();
