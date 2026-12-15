@@ -85,6 +85,8 @@
   };
 
   function detectSubject(pageText) {
+    // a Markdown table's "| --- | --- |" row isn't math
+    pageText = pageText.replace(/^\|(?:\s*:?-+:?\s*\|)+\s*$/gm, "");
     const scores = { Math: 0, English: 0, History: 0, Science: 0 };
     for (const [subject, patterns] of Object.entries(subjectKeywords)) {
       for (const pat of patterns) {

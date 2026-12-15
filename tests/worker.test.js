@@ -545,4 +545,15 @@ test("page: ordinary positioned bits (a badge, a tooltip) aren't a diagram", asy
   noErrors(p);
 });
 
+test("page: a table's | --- | row doesn't make a history page look like math", async () => {
+  const p = await load(`
+    <p>Use the timeline to explain which event of the revolution came first and why it mattered to the war.</p>
+    <table><tr><th>Year</th><th>Event</th><th>Where</th></tr><tr><td>1775</td><td>Lexington and Concord</td><td>Massachusetts</td></tr>
+      <tr><td>1776</td><td>Declaration of Independence</td><td>Philadelphia</td></tr></table>`);
+  await p.press("S");
+  has(p.last().pageText, "| --- | --- | --- |");
+  assert.strictEqual(p.last().subject, "History");
+  noErrors(p);
+});
+
 module.exports = tests;
