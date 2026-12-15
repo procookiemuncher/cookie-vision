@@ -384,13 +384,16 @@ test("page: logos, avatars, nav images and MathJax SVG are skipped; figures carr
       <figure><img id="fig" src="data:image/png;base64,RklH" alt="line graph"><figcaption>Figure 1: a line through (0,1) and (2,5)</figcaption></figure></div>
     <div class="q"><p>Question 2: What is the area of the shaded region?</p><img id="fig2" src="https://cdn.example/q2-shape.png"></div>
     <img id="me" class="user-avatar" src="data:image/png;base64,QVZB">
+    <img id="iconfile" src="https://cdn.example/img/help-icon.png">
+    <p>Question 3: Which company has the largest share?</p><img id="pie" src="https://cdn.example/charts/market-share.png">
     <p>Simplify <mjx-container class="MathJax"><svg id="mj" viewBox="0 0 10 10"><title>x squared</title></svg></mjx-container> fully.</p>`, {
-    setup: (win, doc) => { fakeCanvas(win, { tainted: true }); bigBox(doc, "navpic", "logo", "fig", "fig2", "me", "mj"); },
+    setup: (win, doc) => { fakeCanvas(win, { tainted: true }); bigBox(doc, "navpic", "logo", "fig", "fig2", "me", "iconfile", "pie", "mj"); },
   });
   await p.press("S");
   const body = p.last();
-  assert.deepStrictEqual(body.images, ["data:image/png;base64,RklH", "https://cdn.example/q2-shape.png"]);
-  assert.strictEqual(body.imageNotes.length, 2);
+  assert.deepStrictEqual(body.images, ["data:image/png;base64,RklH", "https://cdn.example/q2-shape.png", "https://cdn.example/charts/market-share.png"]);
+  assert.strictEqual(body.imageNotes.length, 3);
+  has(body.imageNotes[2], "Question 3: Which company");
   has(body.imageNotes[0], "Figure 1: a line through (0,1) and (2,5)", "line graph", "Question 1: Use the graph");
   has(body.imageNotes[1], "Question 2: What is the area");
   noErrors(p);

@@ -685,12 +685,15 @@ STEP: [reasoning 2]`
   // Logos, avatars, icons, banners and the site's own chrome are never the figure a question is about,
   // and formulas drawn as SVG by MathJax are already in the page text
   const IMAGE_NOISE_RE = /(?:^|[\s_\-/.])(?:logo|avatar|icon|emoji|sprite|badge|favicon|profile|spinner|loader|banner|advert|ads?|sponsor|social|share)(?=$|[\s_\-/.\d])/i;
+  // a file name only gets the unambiguous words: "velocity-profile.png", "market-share.png" and
+  // "social_studies_map.png" are figures
+  const FILE_NOISE_RE = /(?:^|[\s_\-/.])(?:logo|avatar|icon|emoji|sprite|favicon|spinner|loader)(?=$|[\s_\-/.\d])/i;
 
   function isNoiseImage(el, w, h) {
     if (inChrome(el) || el.closest?.('button,[role="button"],mjx-container,.katex,.MathJax,math')) return true;
     if (Math.max(w / h, h / w) > 10) return true; // dividers, rules, scrollbars
     const file = tagOf(el) === "IMG" ? (el.currentSrc || el.src || "").replace(/^data:.*$/s, "").split(/[?#]/)[0].split("/").pop() : "";
-    return IMAGE_NOISE_RE.test(`${el.getAttribute("class") || ""} ${el.id || ""}`) || IMAGE_NOISE_RE.test(file)
+    return IMAGE_NOISE_RE.test(`${el.getAttribute("class") || ""} ${el.id || ""}`) || FILE_NOISE_RE.test(file)
       || /^(?:logo|avatar|icon|profile picture)\b/i.test(el.getAttribute("alt") || "");
   }
 
