@@ -741,13 +741,85 @@ STEP: [reasoning 2]`
     return [...new Set([...own, around].filter(Boolean))].join(" | ").slice(0, 200);
   }
 
+  // ── CSS diagrams ──────────────────────────────────────────
+  // A number line, labelled shape or fraction bar built from positioned <div>s reads as "0 A B C 1" in the
+  // page text, which says nothing about where anything sits. Spotted by its labels (several short texts,
+  // absolutely positioned inside one positioned box) and drawn to a picture through SVG <foreignObject>.
+  // Same-origin DOM only; a CSP that blocks data: images, or a browser that taints the canvas, just means
+  // no picture.
+  const DIAGRAM_MIN_LABELS = 4, DIAGRAM_MAX_NODES = 400, DIAGRAM_MAX_LEAVES = 2000;
+
+  function findCssDiagram(skip = []) {
+    const labelsIn = new Map();
+    let checked = 0;
+    for (const el of deepQueryAll("div,span,p,label,b,i,em,strong,sub,sup")) {
+      if (el.children.length || root.contains(el)) continue;
+      const t = (el.textContent || "").trim();
+      if (!t || t.length > 12) continue;
+      if (++checked > DIAGRAM_MAX_LEAVES) break;
+      const win = el.ownerDocument.defaultView;
+      // the label itself, or the tick/marker wrapping it, is what's positioned
+      let abs = null;
+      for (let n = el, i = 0; n && i < 3 && !abs; n = n.parentElement, i++) if (win.getComputedStyle(n).position === "absolute") abs = n;
+      if (!abs) continue;
+      let box = abs.parentElement;
+      while (box && tagOf(box) !== "BODY" && win.getComputedStyle(box).position === "static") box = box.parentElement;
+      if (!box || tagOf(box) === "BODY") continue;
+      if (!labelsIn.has(box)) labelsIn.set(box, new Set());
+      labelsIn.get(box).add(abs);
+    }
+    let best = null, bestCount = DIAGRAM_MIN_LABELS - 1;
+    for (const [box, labels] of labelsIn) {
+      if (labels.size <= bestCount || inChrome(box) || skip.some(s => box.contains(s) || s.contains(box))) continue;
+      const r = box.getBoundingClientRect();
+      if (r.width < MIN_W || r.height < MIN_H || r.width > 2000 || r.height > 2000 || !viewportArea(box)) continue;
+      if (box.querySelectorAll("*").length > DIAGRAM_MAX_NODES) continue;
+      best = box;
+      bestCount = labels.size;
+    }
+    return best;
+  }
+
+  // computed styles copied inline, so the copy inside the SVG lays out like the page did
+  const DIAGRAM_STYLES = ["display", "position", "left", "top", "right", "bottom", "width", "height", "box-sizing",
+    "margin-top", "margin-right", "margin-bottom", "margin-left", "padding-top", "padding-right", "padding-bottom", "padding-left",
+    "border-top", "border-right", "border-bottom", "border-left", "border-radius", "background-color", "background-image",
+    "color", "font-family", "font-size", "font-weight", "font-style", "line-height", "text-align", "vertical-align",
+    "white-space", "letter-spacing", "text-decoration", "transform", "transform-origin", "opacity", "z-index", "overflow",
+    "flex-direction", "justify-content", "align-items", "gap", "grid-template-columns", "grid-template-rows"];
+
+  async function rasterizeElement(el) {
+    const r = el.getBoundingClientRect();
+    const w = Math.round(r.width), h = Math.round(r.height);
+    const win = el.ownerDocument.defaultView;
+    const clone = el.cloneNode(true);
+    const from = [el, ...el.querySelectorAll("*")], to = [clone, ...clone.querySelectorAll("*")];
+    from.forEach((node, i) => {
+      const cs = win.getComputedStyle(node);
+      to[i].setAttribute("style", DIAGRAM_STYLES.map(p => `${p}:${cs.getPropertyValue(p)}`).filter(d => !/:$/.test(d)).join(";"));
+    });
+    clone.querySelectorAll("script,iframe,object,embed").forEach(n => n.remove());
+    // the copy sits at the top-left corner of its own picture
+    clone.style.position = "relative";
+    clone.style.left = clone.style.top = "0";
+    clone.style.margin = "0";
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}"><foreignObject x="0" y="0" width="100%" height="100%">${new XMLSerializer().serializeToString(clone)}</foreignObject></svg>`;
+    return drawToDataUrl(await loadImage("data:image/svg+xml;charset=utf-8," + encodeURIComponent(svg)), w, h);
+  }
+
   // Biggest visible charts/figures on the page as { src, near }: a data URL (or a URL the worker can
-  // fetch) and the page text next to it. Never throws.
+  // fetch) and the page text next to it, plus one CSS-built diagram if there's room. Never throws.
   async function getPageImages(els = imageCandidates()) {
     const out = (await Promise.all(els.map(async el => {
       try { return { src: await elementToDataUrl(el), near: imageNear(el) }; }
       catch (e) { console.log("[ss] image skipped", el.tagName, e); return null; }
     }))).filter(Boolean);
+    if (out.length < MAX_IMAGES) {
+      try {
+        const diagram = findCssDiagram(els);
+        if (diagram) out.push({ src: await rasterizeElement(diagram), near: `diagram drawn on the page | ${imageNear(diagram)}` });
+      } catch (e) { console.log("[ss] css diagram skipped", e); }
+    }
     console.log("[ss] images", out.length);
     return out;
   }

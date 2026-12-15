@@ -485,4 +485,64 @@ test("page: bold, bulleted, numbered or fenced reply lines still parse (older wo
   noErrors(b);
 });
 
+// ── CSS diagrams ───────────────────────────────────────────
+// an <img> that "loads" (or fails like a CSP block would) as soon as it gets a src; srcs are kept for checking
+function fakeImages(win, { fail = false } = {}) {
+  win.__imgSrcs = [];
+  win.Image = class {
+    set src(v) {
+      this._src = v;
+      win.__imgSrcs.push(v);
+      setTimeout(() => (fail ? this.onerror?.(new win.Event("error")) : this.onload?.()), 0);
+    }
+    get src() { return this._src; }
+  };
+}
+
+const NUMBER_LINE = `
+  <p>Which point on the number line below shows 3/4?</p>
+  <div id="line" style="position:relative;width:400px;height:80px;border-top:2px solid black">
+    <span style="position:absolute;left:0">0</span><span style="position:absolute;left:25%">P</span>
+    <div style="position:absolute;left:50%"><span>Q</span></div><span style="position:absolute;left:75%">R</span>
+    <span style="position:absolute;left:100%">1</span>
+  </div>`;
+
+test("page: a number line built from positioned divs is sent as a picture", async () => {
+  const p = await load(NUMBER_LINE, {
+    setup: (win, doc) => { fakeCanvas(win); fakeImages(win); bigBox(doc, "line"); },
+    reply: () => "ANSWER: R\nTYPE: R",
+  });
+  await p.press("S");
+  assert.strictEqual(p.calls.length, 1);
+  assert.deepStrictEqual(p.last().images, ["data:image/png;base64,Q0FOVkFT"]);
+  has(p.last().imageNotes[0], "diagram drawn on the page", "Which point on the number line");
+  const svg = decodeURIComponent(p.win.__imgSrcs[0]);
+  has(svg, "<foreignObject", "position:absolute;left:75%", ">R<");
+  noErrors(p);
+});
+
+test("page: a CSP that blocks the diagram picture just leaves it out", async () => {
+  const p = await load(NUMBER_LINE, {
+    setup: (win, doc) => { fakeCanvas(win); fakeImages(win, { fail: true }); bigBox(doc, "line"); },
+    reply: () => "ANSWER: R\nTYPE: R",
+  });
+  await p.press("S");
+  assert.strictEqual(p.calls.length, 1);
+  assert.deepStrictEqual(p.last().images, []);
+  has(p.last().pageText, "number line");
+  noErrors(p);
+});
+
+test("page: ordinary positioned bits (a badge, a tooltip) aren't a diagram", async () => {
+  const p = await load(`
+    <div id="card" style="position:relative"><p>What is the capital of France? Answer in one word.</p>
+      <span style="position:absolute;right:0">New</span><span style="position:absolute;top:0">5 pts</span></div>`, {
+    setup: (win, doc) => { fakeCanvas(win); fakeImages(win); bigBox(doc, "card"); },
+  });
+  await p.press("S");
+  assert.deepStrictEqual(p.last().images, []);
+  assert.strictEqual(p.win.__imgSrcs.length, 0);
+  noErrors(p);
+});
+
 module.exports = tests;
