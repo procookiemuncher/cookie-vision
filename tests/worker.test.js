@@ -133,6 +133,10 @@ test("worker: Python only for math/science or pages with real arithmetic", async
   const words = await exchange({ pageText: "Question 1 of 10, due 12/14/2026. Who wrote Hamlet?", mode: "solve", subject: "English" });
   assert.strictEqual(tools(words.sent), "[]", "no arithmetic, no Python");
   lacks(words.prompt, "PYTHON");
+  const counter = await exchange({ pageText: "Question 3/10. Score: 8/10. Who wrote Hamlet? Name the author.", mode: "solve", subject: "Default" });
+  assert.strictEqual(tools(counter.sent), "[]", "progress counters aren't fractions");
+  const frac = await exchange({ pageText: "Simplify 6/8 and explain your answer.", mode: "solve", subject: "Default" });
+  assert.ok(tools(frac.sent).includes("codeExecution"), "a real fraction still is");
   const vocab = await exchange({ pageText: "Translate.\n\nFILL-IN BOXES (top to bottom):\nBOX 1 (nearby text: hola)\nBOX 2 (nearby text: adios)", mode: "blanks" }, () => [{ text: "BOX 1: hello" }]);
   assert.strictEqual(tools(vocab.sent), "[]", "BOX numbers alone aren't math");
 });
@@ -178,7 +182,8 @@ test("worker: non-code requests ask for JSON with the work before the answer", a
   assert.strictEqual(cfg.responseMimeType, "application/json");
   assert.deepStrictEqual(cfg.responseSchema.propertyOrdering, ["steps", "answer", "box_text"]);
   assert.strictEqual(r.sent[0].tools, undefined);
-  has(r.prompt, '"box_text"', "JSON");
+  has(r.prompt, '"box_text"', "JSON", '"box_text" must fit it');
+  lacks(r.prompt, "TYPE must fit");
   lacks(r.prompt, "Start response directly with ANSWER:");
   assert.strictEqual(r.out.result, "ANSWER: William Shakespeare\nTYPE: William Shakespeare\nSTEP: Hamlet is a tragedy from about 1600.\nSTEP: It is by Shakespeare.");
   assert.strictEqual(r.out.format, "json");

@@ -79,7 +79,8 @@ const MATH_TEXT = [
   /\d\s*[+*×÷^=<>≤≥]\s*[-−(]?\s*\d/,
   /\d\s+[-−]\s+\d/,
   /\d\s*[x×]\s*\d/,
-  /(?<![\d/.])\d+\s*\/\s*\d+(?![\d/])/,
+  // a fraction, but not a date (1/2/2024) or a progress counter ("Question 3/10", "Score: 8/10")
+  /(?<!\b(?:question|item|page|score|problem|part|slide|card|step|no\.?)\s*:?\s*#?\s*)(?<![\d/.#])\d+\s*\/\s*\d+(?![\d/])/i,
   /\b[a-zA-Z]\s*\^\s*[-(]?\w/,
   /(?<![\w.])[a-zA-Z]\s*=\s*[-−(]?\s*\d/,
   /\\(?:frac|sqrt|cdot|times|div|pi|int|sum|log|ln|sin|cos|tan|theta)(?![a-zA-Z])/,
@@ -173,10 +174,11 @@ const PRECISION = `PRECISION:
 - When rounding the final answer, round to the closest value (up OR down, whichever is nearer)`;
 
 const SELF_CHECK = {
-  solve: `SELF-CHECK before you reply:
+  // field: what the typed answer is called in this reply format (TYPE line, or box_text in JSON)
+  solve: field => `SELF-CHECK before you reply:
 - Re-read the question: does the answer give exactly what it asks for (the right quantity, unit, form and number of parts)?
 - Check the sign, the units and the rounding against the wording, and plug the answer back in when you can
-- If ANSWER BOX FORMAT is listed, TYPE must fit it: a unit or $ printed next to the box means type the number only; use exactly the decimal places, length and pattern it gives`,
+- If ANSWER BOX FORMAT is listed, ${field} must fit it: a unit or $ printed next to the box means type the number only; use exactly the decimal places, length and pattern it gives`,
   blanks: `SELF-CHECK before you reply:
 - For each box, re-read its own question: right quantity, unit, form, spelling and accents?
 - Check signs, units and rounding against the wording and the page's instructions
@@ -293,7 +295,7 @@ ${pageText}`;
 ${hasImages ? `\n${IMAGES_NOTE} Read values, labels and shapes from them; they are part of the question.\n` : ""}${rules}
 ${PRECISION}
 
-${SELF_CHECK.solve}
+${SELF_CHECK.solve(json ? '"box_text"' : "TYPE")}
 
 ${format}
 
