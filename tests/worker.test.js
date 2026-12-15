@@ -28,6 +28,30 @@ async function withGemini(fn) {
   try { return await fn(); } finally { globalThis.fetch = real; }
 }
 
+// one request through the worker against a fake Gemini. respond(n, sentBody) -> Gemini's reply parts
+// (or a Response). Returns what the worker sent to Gemini and what it answered.
+const geminiReply = (parts, finishReason = "STOP") => new Response(JSON.stringify({
+  candidates: [{ finishReason, content: { parts } }],
+}), { status: 200, headers: { "Content-Type": "application/json" } });
+
+async function exchange(body, respond = () => [{ text: "ANSWER: 144" }], env = { GEMINI_API_KEY: "x" }) {
+  const w = await worker();
+  const sent = [];
+  const real = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const b = JSON.parse(init.body);
+    sent.push(b);
+    const r = respond(sent.length, b);
+    return r instanceof Response ? r : geminiReply(r);
+  };
+  try {
+    const res = await w.fetch(post(body), env);
+    return { status: res.status, out: await res.json(), sent, prompt: sent[0]?.contents[0].parts[0].text };
+  } finally { globalThis.fetch = real; }
+}
+const has = (s, ...parts) => parts.forEach(p => assert.ok(s.includes(p), `expected to find ${JSON.stringify(p)} in:\n${s}`));
+const lacks = (s, ...parts) => parts.forEach(p => assert.ok(!s.includes(p), `did not expect ${JSON.stringify(p)} in:\n${s}`));
+
 const tests = [];
 const test = (name, fn) => tests.push({ name, fn });
 
@@ -63,6 +87,35 @@ test("worker: CORS preflight still answers", async () => {
   const res = await w.fetch(new Request("https://w.example/solve", { method: "OPTIONS" }), { ACCESS_KEY: "s3cret" });
   assert.strictEqual(res.status, 200);
   assert.strictEqual(res.headers.get("Access-Control-Allow-Origin"), "*");
+});
+
+// ── prompts ────────────────────────────────────────────────
+test("worker: the subject the bookmarklet sends picks the subject rules", async () => {
+  const math = await exchange({ ...page, subject: "Math" });
+  has(math.prompt, "MATH:", "keep trailing zeros");
+  lacks(math.prompt, "SCIENCE:", "ENGLISH:");
+  const sci = await exchange({ ...page, subject: "Science" });
+  has(sci.prompt, "SCIENCE:", "significant figures");
+  const eng = await exchange({ ...page, subject: "English" });
+  has(eng.prompt, "ENGLISH:", "evidence");
+  const hist = await exchange({ ...page, subject: "History" });
+  has(hist.prompt, "HISTORY:");
+  const odd = await exchange({ ...page, subject: "<script>" });
+  lacks(odd.prompt, "MATH:", "SCIENCE:", "ENGLISH:", "HISTORY:", "<script>");
+});
+
+test("worker: multiple choice solves on its own before matching the options", async () => {
+  const one = await exchange({ pageText: "What is 3 + 4?\n\nOPTIONS:\nA. 6\nB. 7\nC. 8", mode: "choice" }, () => [{ text: "CHOICE: B" }]);
+  has(one.prompt, "before looking at OPTIONS", "check EVERY option", "single correct option");
+  const all = await exchange({ pageText: "Select all primes.\n\nOPTIONS:\nA. 4\nB. 7\nC. 11", mode: "choice", multi: true }, () => [{ text: "CHOICE: B, C" }]);
+  has(all.prompt, "true or false for each option", "comma-separated letters");
+});
+
+test("worker: solve and blanks prompts self-check units, signs and rounding", async () => {
+  const solve = await exchange(page);
+  has(solve.prompt, "SELF-CHECK", "rounding", "ANSWER BOX FORMAT");
+  const blanks = await exchange({ pageText: "Fill in.\n\nFILL-IN BOXES (top to bottom):\nBOX 1 (nearby text: 2 + 2 =)", mode: "blanks" }, () => [{ text: "BOX 1: 4" }]);
+  has(blanks.prompt, "SELF-CHECK", "type the number only", "BOX 1:");
 });
 
 module.exports = tests;

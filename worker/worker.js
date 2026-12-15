@@ -72,6 +72,125 @@ async function imagePart(src) {
   }
 }
 
+// ── Prompts ──────────────────────────────────────────────
+// the bookmarklet guesses the subject from the page's words; anything else gets no extra rules
+const SUBJECT_RULES = {
+  Math: `MATH:
+- Keep exact values (fractions, radicals, π) unless the question asks for a decimal or says to round
+- Round only the final answer, to exactly the places asked, and keep trailing zeros (2.50 for the nearest hundredth)
+- Give the answer in the form asked for: simplest form, mixed number, slope-intercept, interval notation, scientific notation, degrees or radians
+- Watch signs, order of operations and the domain (no negative lengths or probabilities, no dividing by zero)`,
+  Science: `SCIENCE:
+- Convert units before plugging in (g to kg, cm to m, °C to K, mL to L) and carry the units through every step
+- Give the final answer with its unit and with significant figures matching the least precise value given, unless the question says how to round
+- Use standard constants (g = 9.8 m/s², R = 8.314 J/(mol·K), N_A = 6.022 × 10^23) unless the page gives its own values
+- Sanity-check the size and sign of the result (a speed can't be negative, a percent yield can't pass 100)`,
+  English: `ENGLISH:
+- Base answers on the passage: point to specific evidence (a short quote or close paraphrase), not general knowledge
+- Written responses: a clear claim, the evidence, then how the evidence supports the claim; match the length and point of view asked for
+- Vocabulary and grammar: use the context clues and give the exact word form the sentence needs`,
+  History: `HISTORY:
+- Be precise with names, dates, places and causes, and stay in the period and region asked about
+- Written responses: answer the prompt directly with a claim, specific evidence (people, events, documents, dates) and why it matters (cause and effect, change over time)
+- Source questions: use what the source says plus its context (author, audience, purpose, date)`,
+};
+
+const PRECISION = `PRECISION:
+- Never round or truncate any intermediate value, keep all decimal places until the final step
+- For e^x: use at least 10 decimal places
+- For (1 + r/n)^(nt): always compute using e^(nt x ln(1 + r/n)) for maximum precision
+- Double-check all exponent calculations step by step
+- When rounding the final answer, round to the closest value (up OR down, whichever is nearer)`;
+
+const SELF_CHECK = {
+  solve: `SELF-CHECK before you reply:
+- Re-read the question: does the answer give exactly what it asks for (the right quantity, unit, form and number of parts)?
+- Check the sign, the units and the rounding against the wording, and plug the answer back in when you can
+- If ANSWER BOX FORMAT is listed, TYPE must fit it: a unit or $ printed next to the box means type the number only; use exactly the decimal places, length and pattern it gives`,
+  blanks: `SELF-CHECK before you reply:
+- For each box, re-read its own question: right quantity, unit, form, spelling and accents?
+- Check signs, units and rounding against the wording and the page's instructions
+- A box's format hints (numbers only, decimal places, a unit printed before or after it, placeholder, max characters, pattern, rounding rules) say exactly what fits: when a unit or $ is printed next to the box, type the number only; keep trailing zeros when decimal places are given`,
+};
+
+function buildPrompt({ mode, multi, pageText, subject, hasImages }) {
+  const rules = SUBJECT_RULES[subject] ? `\n${SUBJECT_RULES[subject]}\n` : "";
+
+  // multiple choice: the letter(s) first, then the worked steps for Alt+H
+  if (mode === "choice") {
+    return `You are an expert tutor. ${multi ? "Pick ALL correct options from OPTIONS for the select-all-that-apply question below." : "Pick the single correct option from OPTIONS for the question below."}${hasImages ? " Attached images are part of the question." : ""}
+${rules}
+SOLVE FIRST, THEN MATCH:
+- Work the question out on your own before looking at OPTIONS, so a distractor can't steer you
+- Then check EVERY option against your own result. ${multi ? "Decide true or false for each option separately and select exactly the true ones." : "The option that matches is the answer; if none matches exactly, redo the work before settling on the closest."}
+- Distractors are built from common mistakes: wrong sign, units not converted, rounding too early, the right value for a different quantity, an always/never claim with an exception
+
+Reply with these lines and nothing else:
+CHOICE: [${multi ? "comma-separated letters only, e.g. A, C" : "letter only"}]
+STEP: [work / reason]
+- For math, show the work as 2-6 STEP lines: each STEP is one equation in LaTeX wrapped in $...$ (fractions as \\frac{a}{b}), one small change from the previous step, ending at the chosen option's value
+- For non-math questions, 1-3 STEP lines, each one short sentence
+
+PAGE TEXT:
+${pageText}`;
+  }
+
+  // several fill-in boxes on one page (e.g. a list of vocab/translation questions)
+  if (mode === "blanks") {
+    return `You are an expert tutor. The page below has several fill-in answer boxes, listed at the end under FILL-IN BOXES with the text nearest each one. Work out the correct answer for EACH box.${hasImages ? " Attached images are part of the questions." : ""}
+${rules}
+${SELF_CHECK.blanks}
+
+Reply with one line per box first, then the worked steps, and nothing else:
+BOX 1: [exactly what the student should type]
+BOX 2: [exactly what the student should type]
+STEP 1: [work for box 1]
+STEP 1: [work for box 1]
+STEP 2: [work for box 2]
+
+- BOX lines: only the answer itself: no explanation, no LaTeX, no $ signs, no quotes
+- For language questions answer in the target language with correct accents and spelling
+- Multiple choice boxes: solve the question yourself first, then check each option against your result and give its letter(s)
+- Keep the same numbering as the list; if a box has no determinable answer write BOX n: NONE
+- After ALL the BOX lines, give each math box 2-4 STEP n lines (n = its box number): each one equation in LaTeX wrapped in $...$ (fractions as \\frac{a}{b}), one small change from the previous step, ending at the answer
+- For a box needing reasoning give 1-2 STEP n lines, each one short sentence; skip steps for vocabulary, spelling and translation boxes
+
+PAGE TEXT:
+${pageText}`;
+  }
+
+  return `You are an expert tutor. Find and answer any questions in the page text below. If it has EARLIER PART sections, they are context from previous parts of the same problem; answer the CURRENT PART.
+${hasImages ? "\nImages of the charts/figures on the page are attached. Read values, labels and shapes from them; they are part of the question.\n" : ""}${rules}
+${PRECISION}
+
+${SELF_CHECK.solve}
+
+FORMAT:
+- Start response directly with ANSWER: — no intro text or preamble ever
+- If page text is pure unreadable gibberish with no recognizable words or math, respond with:
+  "ANSWER: Could not read page clearly."
+- Use LaTeX math notation for ALL equations, wrapped in $...$
+- Write every fraction as \\frac{a}{b} (never a/b), roots as \\sqrt{x}, powers as x^{n}
+- Format EVERY response EXACTLY like this (each on its own line, nothing else):
+
+ANSWER: [final answer]
+TYPE: [the literal plain text a student would type or paste into the answer box for this question — no LaTeX, no $ signs, no units unless the box asks for them. For short/math boxes give the exact value (e.g. x=5, 3/4, 2.47, mitochondria). For free-response, explanation, or short-essay questions, write the full clear plain-text response ready to paste. Write NONE only if the question cannot be answered in text (e.g. drawing a graph or plotting points)]
+STEP: [formula in LaTeX]
+STEP: [plug in numbers in LaTeX]
+STEP: [simplify in LaTeX]
+STEP: [simplify further in LaTeX]
+STEP: [final calculation in LaTeX]
+STEP: [rounded answer]
+
+- Each STEP line shows ONE small change from the previous step
+- No labels, no extra words, no blank lines — just ANSWER: and STEP: lines
+- For written subjects: each STEP is one short sentence, no LaTeX needed
+- Extract questions only, ignore all navigation, ads, and irrelevant page content
+
+PAGE TEXT:
+${pageText}`;
+}
+
 export default {
   async fetch(request, env) {
 
@@ -117,81 +236,9 @@ export default {
 
     const imageParts = (await Promise.all((Array.isArray(images) ? images : []).slice(0, 8).map(imagePart))).filter(Boolean);
 
-    const solvePrompt = `You are an expert tutor. Find and answer any questions in the page text below. If it has EARLIER PART sections, they are context from previous parts of the same problem; answer the CURRENT PART.
-${imageParts.length ? "\nImages of the charts/figures on the page are attached. Read values, labels and shapes from them; they are part of the question.\n" : ""}
-PRECISION:
-- Never round or truncate any intermediate value, keep all decimal places until the final step
-- For e^x: use at least 10 decimal places
-- For (1 + r/n)^(nt): always compute using e^(nt x ln(1 + r/n)) for maximum precision
-- Double-check all exponent calculations step by step
-- When rounding the final answer, round to the closest value (up OR down, whichever is nearer)
-
-FORMAT:
-- Start response directly with ANSWER: — no intro text or preamble ever
-- If page text is pure unreadable gibberish with no recognizable words or math, respond with:
-  "ANSWER: Could not read page clearly."
-- Use LaTeX math notation for ALL equations, wrapped in $...$
-- Write every fraction as \\frac{a}{b} (never a/b), roots as \\sqrt{x}, powers as x^{n}
-- Format EVERY response EXACTLY like this (each on its own line, nothing else):
-
-ANSWER: [final answer]
-TYPE: [the literal plain text a student would type or paste into the answer box for this question — no LaTeX, no $ signs, no units unless the box asks for them. For short/math boxes give the exact value (e.g. x=5, 3/4, 2.47, mitochondria). For free-response, explanation, or short-essay questions, write the full clear plain-text response ready to paste. Write NONE only if the question cannot be answered in text (e.g. drawing a graph or plotting points)]
-STEP: [formula in LaTeX]
-STEP: [plug in numbers in LaTeX]
-STEP: [simplify in LaTeX]
-STEP: [simplify further in LaTeX]
-STEP: [final calculation in LaTeX]
-STEP: [rounded answer]
-
-- Each STEP line shows ONE small change from the previous step
-- No labels, no extra words, no blank lines — just ANSWER: and STEP: lines
-- For written subjects: each STEP is one short sentence, no LaTeX needed
-- Extract questions only, ignore all navigation, ads, and irrelevant page content
-
-PAGE TEXT:
-${pageText}`;
-
-    // multiple choice: the letter(s) first, then the worked steps for Alt+H
-    const choicePrompt = multi
-      ? `You are an expert tutor. Pick ALL correct options from OPTIONS for the select-all-that-apply question below.${imageParts.length ? " Attached images are part of the question." : ""}
-Reply with these lines and nothing else:
-CHOICE: [comma-separated letters only, e.g. A, C]
-STEP: [work / reason]
-- For math, show the work as 2-6 STEP lines: each STEP is one equation in LaTeX wrapped in $...$ (fractions as \\frac{a}{b}), one small change from the previous step, ending at the chosen option's value
-- For non-math questions, 1-3 STEP lines, each one short sentence
-
-PAGE TEXT:
-${pageText}`
-      : `You are an expert tutor. Pick the single correct option from OPTIONS for the question below.${imageParts.length ? " Attached images are part of the question." : ""}
-Reply with these lines and nothing else:
-CHOICE: [letter only]
-STEP: [work / reason]
-- For math, show the work as 2-6 STEP lines: each STEP is one equation in LaTeX wrapped in $...$ (fractions as \\frac{a}{b}), one small change from the previous step, ending at the chosen option's value
-- For non-math questions, 1-3 STEP lines, each one short sentence
-
-PAGE TEXT:
-${pageText}`;
-
-    // several fill-in boxes on one page (e.g. a list of vocab/translation questions)
-    const blanksPrompt = `You are an expert tutor. The page below has several fill-in answer boxes, listed at the end under FILL-IN BOXES with the text nearest each one. Work out the correct answer for EACH box.${imageParts.length ? " Attached images are part of the questions." : ""}
-Reply with one line per box first, then the worked steps, and nothing else:
-BOX 1: [exactly what the student should type]
-BOX 2: [exactly what the student should type]
-STEP 1: [work for box 1]
-STEP 1: [work for box 1]
-STEP 2: [work for box 2]
-
-- BOX lines: only the answer itself: no explanation, no LaTeX, no $ signs, no quotes
-- For language questions answer in the target language with correct accents and spelling
-- Keep the same numbering as the list; if a box has no determinable answer write BOX n: NONE
-- After ALL the BOX lines, give each math box 2-4 STEP n lines (n = its box number): each one equation in LaTeX wrapped in $...$ (fractions as \\frac{a}{b}), one small change from the previous step, ending at the answer
-- For a box needing reasoning give 1-2 STEP n lines, each one short sentence; skip steps for vocabulary, spelling and translation boxes
-
-PAGE TEXT:
-${pageText}`;
-
+    const subject = SUBJECT_RULES[body.subject] ? body.subject : "Default";
     const isChoice = mode === "choice";
-    const fullPrompt = isChoice ? choicePrompt : mode === "blanks" ? blanksPrompt : solvePrompt;
+    const fullPrompt = buildPrompt({ mode, multi, pageText, subject, hasImages: imageParts.length > 0 });
 
     try {
       const { response, data, raw } = await callGemini(
