@@ -108,7 +108,7 @@ test("worker: multiple choice solves on its own before matching the options", as
   const one = await exchange({ pageText: "What is 3 + 4?\n\nOPTIONS:\nA. 6\nB. 7\nC. 8", mode: "choice" }, () => [{ text: "CHOICE: B" }]);
   has(one.prompt, "before looking at OPTIONS", "check EVERY option", "single correct option");
   const all = await exchange({ pageText: "Select all primes.\n\nOPTIONS:\nA. 4\nB. 7\nC. 11", mode: "choice", multi: true }, () => [{ text: "CHOICE: B, C" }]);
-  has(all.prompt, "true or false for each option", "comma-separated letters");
+  has(all.prompt, "true or false for each option", "comma-separated");
 });
 
 test("worker: solve and blanks prompts self-check units, signs and rounding", async () => {
@@ -165,6 +165,78 @@ test("worker: markdown around the markers is cleaned up", async () => {
   const blanks = await exchange({ pageText: "Add.\n\nFILL-IN BOXES (top to bottom):\nBOX 1 (nearby text: 3 + 4 =)", mode: "blanks" },
     () => [{ text: "**Box 1)** 7\nStep 1: $3+4=7$\nstep-by-step done" }]);
   assert.strictEqual(blanks.out.result, "BOX 1: 7\nSTEP 1: $3+4=7$\nstep-by-step done");
+});
+
+// ── structured output ──────────────────────────────────────
+const jsonText = o => [{ text: JSON.stringify(o) }];
+
+test("worker: non-code requests ask for JSON with the work before the answer", async () => {
+  const r = await exchange({ pageText: "Who wrote Hamlet? Explain briefly.", mode: "solve", subject: "English" },
+    () => jsonText({ steps: ["Hamlet is a tragedy from about 1600.", "It is by Shakespeare."], answer: "William Shakespeare", box_text: "William Shakespeare" }));
+  const cfg = r.sent[0].generationConfig;
+  assert.strictEqual(cfg.responseMimeType, "application/json");
+  assert.deepStrictEqual(cfg.responseSchema.propertyOrdering, ["steps", "answer", "box_text"]);
+  assert.strictEqual(r.sent[0].tools, undefined);
+  has(r.prompt, '"box_text"', "JSON");
+  lacks(r.prompt, "Start response directly with ANSWER:");
+  assert.strictEqual(r.out.result, "ANSWER: William Shakespeare\nTYPE: William Shakespeare\nSTEP: Hamlet is a tragedy from about 1600.\nSTEP: It is by Shakespeare.");
+  assert.strictEqual(r.out.format, "json");
+});
+
+test("worker: code execution requests stay on the line format (no schema)", async () => {
+  const r = await exchange({ ...page, subject: "Math" });
+  assert.strictEqual(r.sent[0].generationConfig.responseSchema, undefined);
+  assert.strictEqual(r.sent[0].generationConfig.responseMimeType, undefined);
+  has(r.prompt, "Start response directly with ANSWER:");
+});
+
+test("worker: JSON choice and blanks come back as CHOICE / BOX n / STEP n lines", async () => {
+  const c = await exchange({ pageText: "Which planet is largest?\n\nOPTIONS:\nA. Mars\nB. Jupiter", mode: "choice", subject: "Science" },
+    () => [{ text: "CHOICE: B\nSTEP: Jupiter is the biggest" }]);
+  assert.strictEqual(c.out.result, "CHOICE: B\nSTEP: Jupiter is the biggest");
+  const c2 = await exchange({ pageText: "Which author wrote Hamlet?\n\nOPTIONS:\nA. Dickens\nB. Shakespeare", mode: "choice", subject: "English" },
+    (n, b) => { assert.deepStrictEqual(b.generationConfig.responseSchema.propertyOrdering, ["steps", "choice"]); return jsonText({ steps: ["Hamlet is Shakespeare's."], choice: "B" }); });
+  assert.strictEqual(c2.out.result, "CHOICE: B\nSTEP: Hamlet is Shakespeare's.");
+  const b = await exchange({ pageText: "Translate.\n\nFILL-IN BOXES (top to bottom):\nBOX 1 (nearby text: hola)\nBOX 2 (nearby text: adios)", mode: "blanks" },
+    () => jsonText({ steps: [{ box: 2, step: "adios means goodbye" }, { box: 0, step: "junk" }], answers: [{ box: 2, answer: "goodbye" }, { box: 1, answer: "hello" }, { box: 3, answer: "" }] }));
+  assert.strictEqual(b.out.result, "BOX 1: hello\nBOX 2: goodbye\nBOX 3: NONE\nSTEP 2: adios means goodbye");
+});
+
+test("worker: LaTeX with single backslashes inside JSON survives", async () => {
+  // \frac \times \neq \beta \rho are valid JSON escapes (form feed, tab, newline, backspace, return); \sqrt isn't
+  const raw = String.raw`{"steps":["$\frac{1}{2} \times 2 \neq \beta$","$\sqrt{4} = 2$"],"answer":"$\rho = \frac{m}{V}$","box_text":"1"}`;
+  const r = await exchange({ pageText: "Explain what the symbols in the density formula mean.", mode: "solve", subject: "English" }, () => [{ text: raw }]);
+  assert.strictEqual(r.out.result, String.raw`ANSWER: $\rho = \frac{m}{V}$` + "\nTYPE: 1\n" + String.raw`STEP: $\frac{1}{2} \times 2 \neq \beta$` + "\n" + String.raw`STEP: $\sqrt{4} = 2$`);
+  const ok = await exchange({ pageText: "Explain what the symbols in the density formula mean.", mode: "solve", subject: "English" },
+    () => jsonText({ steps: ["$\\frac{1}{2}$"], answer: "$\\frac{1}{2}$", box_text: "Line one.\n\nLine two." }));
+  assert.strictEqual(ok.out.result, "ANSWER: $\\frac{1}{2}$\nTYPE: Line one. Line two.\nSTEP: $\\frac{1}{2}$");
+});
+
+test("worker: a model that ignores the schema is still read as lines", async () => {
+  const r = await exchange({ pageText: "Who wrote Hamlet? Explain briefly.", mode: "solve", subject: "English" }, () => [{ text: "**ANSWER:** Shakespeare\nTYPE: Shakespeare" }]);
+  assert.strictEqual(r.out.result, "ANSWER: Shakespeare\nTYPE: Shakespeare");
+  assert.strictEqual(r.out.format, "text");
+});
+
+test("worker: Gemini refusing the schema or the tool falls back to the old plain request", async () => {
+  const refuse = () => new Response(JSON.stringify({ error: { code: 400, status: "INVALID_ARGUMENT", message: "unknown field" } }), { status: 400 });
+  for (const body of [{ pageText: "Who wrote Hamlet? Explain briefly.", mode: "solve", subject: "English" }, { ...page, subject: "Math" }]) {
+    const r = await exchange(body, n => n === 1 ? refuse() : [{ text: "ANSWER: ok\nTYPE: ok" }]);
+    assert.strictEqual(r.status, 200);
+    assert.strictEqual(r.sent.length, 2);
+    const second = r.sent[1];
+    assert.strictEqual(second.tools, undefined);
+    assert.strictEqual(second.generationConfig.responseSchema, undefined);
+    assert.strictEqual(second.generationConfig.thinkingConfig.thinkingBudget, 1024);
+    assert.strictEqual(r.out.result, "ANSWER: ok\nTYPE: ok");
+  }
+});
+
+test("worker: a JSON reply cut off at MAX_TOKENS is an error, not a blank answer", async () => {
+  const r = await exchange({ pageText: "Who wrote Hamlet? Explain briefly.", mode: "solve", subject: "English" },
+    () => geminiReply([{ text: '{"steps":["Hamlet is' }], "MAX_TOKENS"));
+  assert.strictEqual(r.status, 500);
+  has(r.out.error, "MAX_TOKENS");
 });
 
 module.exports = tests;
