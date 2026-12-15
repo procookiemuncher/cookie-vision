@@ -1737,15 +1737,20 @@ Be precise.`;
 
     try {
       let pageText = ctx.text + getPageText();
-      if ((!pageText || pageText.length < 20) && ctx.images.length) {
-        pageText = "Solve the question shown in the attached image(s).";
+      let pageImages = null;
+      if (pageText.trim().length < 20) {
+        // next to no text: the question is probably a picture (a canvas, a scanned worksheet), so look before giving up
+        pageImages = await getPageImages();
+        if (ctx.images.length || pageImages.length) {
+          pageText = `${pageText.trim() ? `${pageText.trim()}\n` : ""}Solve the question shown in the attached image(s).`;
+        }
       }
-      if (!pageText || pageText.length < 20) {
+      if (pageText.trim().length < 20) {
         elStep.innerHTML = `<span style="color:rgba(0,0,0,0.4);font-size:11px;font-family:monospace">no text found</span>`;
         show();
         return;
       }
-      const raw = await solveWithWorker(pageText, undefined, ctx.images);
+      const raw = await solveWithWorker(pageText, undefined, ctx.images, false, pageImages);
       const parsed = parseResponse(raw);
       console.log("[ss] solve reply:", JSON.stringify(raw.slice(0, 300)), "-> type:", JSON.stringify(parsed.type));
       if (!parsed.answer && !parsed.steps.length) {

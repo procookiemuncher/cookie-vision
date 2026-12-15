@@ -328,4 +328,85 @@ test("page: ARIA grids become Markdown too, layout tables stay plain text", asyn
   noErrors(p);
 });
 
+// jsdom draws nothing and gives every element a 400x20 box; figures need a real size and a canvas that "works"
+function bigBox(doc, ...ids) {
+  ids.forEach((id, i) => {
+    const el = doc.getElementById(id);
+    const rect = { x: 50, y: 40 + i * 320, left: 50, top: 40 + i * 320, width: 400, height: 300, right: 450, bottom: 340 + i * 320 };
+    el.getBoundingClientRect = () => rect;
+    el.getClientRects = () => [rect];
+  });
+}
+// tainted: like a browser drawing a cross-origin picture without CORS, reading it back throws
+function fakeCanvas(win, { tainted = false } = {}) {
+  win.HTMLCanvasElement.prototype.getContext = () => ({ fillRect() {}, drawImage() {}, fillStyle: "" });
+  win.HTMLCanvasElement.prototype.toDataURL = () => {
+    if (tainted) throw new win.DOMException("Tainted canvases may not be exported.", "SecurityError");
+    return "data:image/png;base64,Q0FOVkFT";
+  };
+}
+
+test("page: a page that's only a canvas is solved from the picture, not 'no text found'", async () => {
+  const p = await load(`<div id="app"><canvas id="board" width="400" height="300"></canvas></div>`, {
+    setup: (win, doc) => { fakeCanvas(win); bigBox(doc, "board"); },
+  });
+  await p.press("S");
+  assert.strictEqual(p.calls.length, 1);
+  assert.strictEqual(p.last().mode, "solve");
+  has(p.last().pageText, "Solve the question shown in the attached image");
+  assert.deepStrictEqual(p.last().images, ["data:image/png;base64,Q0FOVkFT"]);
+  lacks(p.doc.getElementById("__ss_step__").textContent, "no text found");
+  noErrors(p);
+});
+
+test("page: an image-only <img> page with a short label keeps the label", async () => {
+  const p = await load(`<p>Item 3</p><img id="scan" src="data:image/png;base64,U0NBTg==">`, { setup: (win, doc) => bigBox(doc, "scan") });
+  await p.press("S");
+  assert.strictEqual(p.calls.length, 1);
+  has(p.last().pageText, "Item 3\nSolve the question shown");
+  assert.deepStrictEqual(p.last().images, ["data:image/png;base64,U0NBTg=="]);
+  noErrors(p);
+});
+
+test("page: no text and no picture still says 'no text found' without calling the worker", async () => {
+  const p = await load(`<p>Hi</p>`);
+  await p.press("S");
+  assert.strictEqual(p.calls.length, 0);
+  has(p.doc.getElementById("__ss_step__").textContent, "no text found");
+  noErrors(p);
+});
+
+test("page: logos, avatars, nav images and MathJax SVG are skipped; figures carry the text next to them", async () => {
+  const p = await load(`
+    <nav><img id="navpic" src="data:image/png;base64,TkFW" alt="Home"></nav>
+    <img id="logo" class="site-logo" src="data:image/png;base64,TE9HTw==">
+    <div class="q"><p>Question 1: Use the graph to find the slope of the line.</p>
+      <figure><img id="fig" src="data:image/png;base64,RklH" alt="line graph"><figcaption>Figure 1: a line through (0,1) and (2,5)</figcaption></figure></div>
+    <div class="q"><p>Question 2: What is the area of the shaded region?</p><img id="fig2" src="https://cdn.example/q2-shape.png"></div>
+    <img id="me" class="user-avatar" src="data:image/png;base64,QVZB">
+    <p>Simplify <mjx-container class="MathJax"><svg id="mj" viewBox="0 0 10 10"><title>x squared</title></svg></mjx-container> fully.</p>`, {
+    setup: (win, doc) => { fakeCanvas(win, { tainted: true }); bigBox(doc, "navpic", "logo", "fig", "fig2", "me", "mj"); },
+  });
+  await p.press("S");
+  const body = p.last();
+  assert.deepStrictEqual(body.images, ["data:image/png;base64,RklH", "https://cdn.example/q2-shape.png"]);
+  assert.strictEqual(body.imageNotes.length, 2);
+  has(body.imageNotes[0], "Figure 1: a line through (0,1) and (2,5)", "line graph", "Question 1: Use the graph");
+  has(body.imageNotes[1], "Question 2: What is the area");
+  noErrors(p);
+});
+
+test("page: snapshot pictures say which earlier part they came from", async () => {
+  const p = await load(`<p>Part A: the graph below shows a car's speed over time.</p><img id="g" src="data:image/png;base64,R1JBUEg=">`, {
+    setup: (win, doc) => bigBox(doc, "g"),
+  });
+  await p.press("P");
+  await p.press("S");
+  const body = p.last();
+  assert.strictEqual(body.images.length, 2, "the snapshot's picture and the page's own");
+  has(body.imageNotes[0], "EARLIER PART 1", "Part A");
+  lacks(body.imageNotes[1], "EARLIER PART");
+  noErrors(p);
+});
+
 module.exports = tests;
