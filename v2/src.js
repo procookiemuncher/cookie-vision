@@ -649,10 +649,12 @@ STEP: [reasoning 2]`
     return c.toDataURL("image/png");
   }
 
+  // a CSP that blocks data: images fires onerror; a page that never answers at all gets a timeout
   const loadImage = src => new Promise((resolve, reject) => {
     const img = new Image();
-    img.onload = () => resolve(img);
-    img.onerror = reject;
+    const timer = setTimeout(() => reject(new Error("image load timed out")), 3000);
+    img.onload = () => { clearTimeout(timer); resolve(img); };
+    img.onerror = e => { clearTimeout(timer); reject(e); };
     img.src = src;
   });
 
@@ -678,27 +680,82 @@ STEP: [reasoning 2]`
     return drawToDataUrl(await loadImage(svgUrl), w, h);
   }
 
-  // Biggest visible charts/figures on the page, as data URLs. Never throws.
-  async function getPageImages() {
-    const candidates = deepQueryAll("canvas,svg,img")
+  // Logos, avatars, icons, banners and the site's own chrome are never the figure a question is about,
+  // and formulas drawn as SVG by MathJax are already in the page text
+  const IMAGE_NOISE_RE = /(?:^|[\s_\-/.])(?:logo|avatar|icon|emoji|sprite|badge|favicon|profile|spinner|loader|banner|advert|ads?|sponsor|social|share)(?=$|[\s_\-/.\d])/i;
+
+  function isNoiseImage(el, w, h) {
+    if (inChrome(el) || el.closest?.('button,[role="button"],mjx-container,.katex,.MathJax,math')) return true;
+    if (Math.max(w / h, h / w) > 10) return true; // dividers, rules, scrollbars
+    const file = tagOf(el) === "IMG" ? (el.currentSrc || el.src || "").replace(/^data:.*$/s, "").split(/[?#]/)[0].split("/").pop() : "";
+    return IMAGE_NOISE_RE.test(`${el.getAttribute("class") || ""} ${el.id || ""}`) || IMAGE_NOISE_RE.test(file)
+      || /^(?:logo|avatar|icon|profile picture)\b/i.test(el.getAttribute("alt") || "");
+  }
+
+  // The figures worth sending: biggest visible first, at most MAX_IMAGES, then in page order
+  function imageCandidates() {
+    const seenSrc = new Set();
+    return deepQueryAll("canvas,svg,img")
       .filter(el => !root.contains(el) && !el.closest?.("svg svg"))
       .map(el => {
         const r = el.getBoundingClientRect();
         return { el, w: r.width, h: r.height, area: viewportArea(el) };
       })
-      .filter(c => c.area > 0 && c.w >= MIN_W && c.h >= MIN_H)
-      .sort((a, b) => b.area - a.area);
-    const out = (await Promise.all(candidates.slice(0, MAX_IMAGES).map(async c => {
-      try { return await elementToDataUrl(c.el); }
-      catch (e) { console.log("[ss] image skipped", c.el.tagName, e); return null; }
+      .filter(c => c.area > 0 && c.w >= MIN_W && c.h >= MIN_H && !isNoiseImage(c.el, c.w, c.h))
+      .sort((a, b) => b.area - a.area)
+      .filter(c => {
+        // a thumbnail and its zoomed copy are the same picture
+        const src = tagOf(c.el) === "IMG" && (c.el.currentSrc || c.el.src);
+        if (!src) return true;
+        if (seenSrc.has(src)) return false;
+        seenSrc.add(src);
+        return true;
+      })
+      .slice(0, MAX_IMAGES)
+      .map(c => c.el)
+      .sort(domOrderSort);
+  }
+
+  // The nearest text on one side of an element, climbing out of wrappers that hold nothing else
+  function textBeside(el, side) {
+    const step = side === "before" ? "previousSibling" : "nextSibling";
+    for (let n = el, depth = 0; n && depth < 6 && tagOf(n) !== "BODY"; n = n.parentElement, depth++) {
+      for (let s = n[step]; s; s = s[step]) {
+        if (s.nodeType === 1 && (root.contains(s) || SKIP_TEXT_TAGS.has(tagOf(s)))) continue;
+        const t = s.nodeType === 3 ? s.nodeValue.trim().replace(/\s+/g, " ") : s.nodeType === 1 ? cleanText(s) : "";
+        if (t.length >= 3) return t;
+      }
+    }
+    return "";
+  }
+
+  // What the model is told about a picture: [IMAGE 2 near: "Figure 3 | Question 2: use the graph..."]
+  function imageNear(el) {
+    const caption = el.closest?.("figure")?.querySelector("figcaption");
+    const labelledBy = (el.getAttribute("aria-labelledby") || "").split(/\s+/).filter(Boolean)
+      .map(id => el.ownerDocument.getElementById(id)).filter(Boolean).map(cleanText).join(" ");
+    const own = [caption ? cleanText(caption) : "", labelledBy, el.getAttribute("aria-label"), el.getAttribute("alt"), el.getAttribute("title"),
+      tagOf(el) === "SVG" ? el.querySelector("title")?.textContent : ""].map(t => (t || "").trim().replace(/\s+/g, " ")).filter(Boolean);
+    const before = textBeside(el, "before");
+    const around = before ? before.slice(-120) : textBeside(el, "after").slice(0, 120);
+    return [...new Set([...own, around].filter(Boolean))].join(" | ").slice(0, 200);
+  }
+
+  // Biggest visible charts/figures on the page as { src, near }: a data URL (or a URL the worker can
+  // fetch) and the page text next to it. Never throws.
+  async function getPageImages(els = imageCandidates()) {
+    const out = (await Promise.all(els.map(async el => {
+      try { return { src: await elementToDataUrl(el), near: imageNear(el) }; }
+      catch (e) { console.log("[ss] image skipped", el.tagName, e); return null; }
     }))).filter(Boolean);
     console.log("[ss] images", out.length);
     return out;
   }
 
   // ── Worker API ────────────────────────────────────────────
-  async function solveWithWorker(pageText, promptOverride, snapshotImages = [], multi = false) {
-    const images = [...snapshotImages, ...await getPageImages()].slice(-MAX_TOTAL_IMAGES);
+  // pageImages: already captured by the caller (image-only pages), so they aren't captured twice
+  async function solveWithWorker(pageText, promptOverride, snapshotImages = [], multi = false, pageImages = null) {
+    const images = [...snapshotImages, ...(pageImages || await getPageImages())].slice(-MAX_TOTAL_IMAGES);
     const subject = detectSubject(pageText);
     const prompt = promptOverride || promptsConfig[subject];
 
@@ -706,7 +763,7 @@ STEP: [reasoning 2]`
       const res = await fetch(`${WORKER_URL}/solve`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ key: ACCESS_KEY, pageText, subject, prompt, images, multi, mode: promptOverride === mcqPrompt ? "choice" : promptOverride === blanksPrompt ? "blanks" : "solve" })
+        body: JSON.stringify({ key: ACCESS_KEY, pageText, subject, prompt, images: images.map(i => i.src), imageNotes: images.map(i => i.near || ""), multi, mode: promptOverride === mcqPrompt ? "choice" : promptOverride === blanksPrompt ? "blanks" : "solve" })
       });
 
       if (!res.ok) {
@@ -1578,7 +1635,10 @@ Be precise.`;
     });
     return {
       text: `${parts.join("\n\n")}\n\nCURRENT PART (answer this one, using the earlier parts as context):\n`,
-      images: taken.flatMap(s => s.images)
+      // a snapshot's pictures say which earlier part they came from; a pasted screenshot has no text of its own
+      images: taken.flatMap((snap, i) => snap.images.map(img => snap.text
+        ? { ...img, near: `EARLIER PART ${i + 1}${img.near ? `: ${img.near}` : ""}` }
+        : img))
     };
   }
 
@@ -1719,7 +1779,7 @@ Be precise.`;
     const reader = new FileReader();
     reader.onload = async () => {
       if (typeof reader.result !== "string") return;
-      snapshots.push({ text: "", images: [reader.result] });
+      snapshots.push({ text: "", images: [{ src: reader.result, near: "pasted screenshot" }] });
       console.log("[ss] pasted image snapshot", snapshots.length);
       for (let i = 0; i < 2; i++) {
         setBusy(true); await new Promise(r => setTimeout(r, 150));
