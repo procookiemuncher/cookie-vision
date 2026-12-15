@@ -91,6 +91,23 @@ const wantsCode = (subject, pageText) => subject === "Math" || subject === "Scie
 
 const CODE_NOTE = `PYTHON: you can run Python code. Use it to do or check every calculation (arithmetic, powers, roots, logs, trig, unit conversions, rounding) instead of working it out in your head. Then write the reply in the format below as plain text after the code: never print the reply from the code and never put it in a code block.`;
 
+// ── Thinking budget ──────────────────────────────────────
+// Lookups and vocab keep the old 1024. Math/science gets more, more again for multi-step problems,
+// long worksheets of math boxes and figures to read.
+const MULTI_STEP_RE = /\b(?:then|after|total|each|per|rate|ratio|percent|interest|compound|probability|average|mean|derivative|integral|system|simultaneous|convert|velocity|acceleration|molar|concentration|half-life)\b/i;
+
+function thinkingBudget({ pageText, mathy, imageCount }) {
+  let level = 0;
+  if (mathy) {
+    level++;
+    const numbers = (pageText.match(/\d+(?:\.\d+)?/g) || []).length;
+    if (numbers >= 6 || MULTI_STEP_RE.test(pageText)) level++;
+    if ((pageText.match(/^BOX \d+/gm) || []).length >= 4) level++;
+  }
+  if (imageCount >= 2 || (imageCount && mathy)) level++;
+  return [1024, 2048, 4096, 8192][Math.min(level, 3)];
+}
+
 // ── Reading the reply ────────────────────────────────────
 // "**Answer:** 5", "- STEP: x", "Box 2) y" -> the plain "ANSWER: 5" lines the bookmarklet reads.
 // A single question's steps carry no number ("Step 1:" -> "STEP:"); fill-in boxes keep theirs.
@@ -395,16 +412,16 @@ export default {
 
     // Python checks the arithmetic, but only where there is arithmetic: it costs time on everything else.
     // Everything else gets a response schema, so the answer can't come back in some other layout.
-    let plan = { code: wantsCode(subject, pageText), budget: 1024 };
-    plan.json = !plan.code;
+    const mathy = wantsCode(subject, pageText);
+    let plan = { code: mathy, json: !mathy, budget: thinkingBudget({ pageText, mathy, imageCount: imageParts.length }) };
 
     const requestBody = p => ({
       contents: [{ parts: [{ text: buildPrompt({ mode: kind, multi, pageText, subject, hasImages, code: p.code, json: p.json }) }, ...imageParts] }],
       tools: p.code ? [{ codeExecution: {} }] : undefined,
       generationConfig: {
         temperature: 0,
-        // thinking tokens and the Python code come out of this too, so leave plenty of room
-        maxOutputTokens: (isChoice ? 8192 : 16384) + (p.code ? 4096 : 0),
+        // thinking tokens and the Python code come out of this too, so a bigger budget gets a bigger cap
+        maxOutputTokens: (isChoice ? 8192 : 16384) + (p.budget - 1024) + (p.code ? 4096 : 0),
         thinkingConfig: { thinkingBudget: p.budget },
         ...(p.json ? { responseMimeType: "application/json", responseSchema: SCHEMAS[kind] } : {}),
       },

@@ -239,4 +239,27 @@ test("worker: a JSON reply cut off at MAX_TOKENS is an error, not a blank answer
   has(r.out.error, "MAX_TOKENS");
 });
 
+// ── thinking budget ────────────────────────────────────────
+const PNG = "data:image/png;base64,iVBORw0KGgo=";
+const budget = r => r.sent[0].generationConfig.thinkingConfig.thinkingBudget;
+const cap = r => r.sent[0].generationConfig.maxOutputTokens;
+
+test("worker: vocab stays light, multi-step math and figures get more thinking", async () => {
+  const vocab = await exchange({ pageText: "Translate.\n\nFILL-IN BOXES (top to bottom):\nBOX 1 (nearby text: hola)", mode: "blanks", subject: "English" }, () => [{ text: "BOX 1: hello" }]);
+  assert.strictEqual(budget(vocab), 1024);
+  assert.strictEqual(cap(vocab), 16384, "same output cap as before for simple requests");
+  const choice = await exchange({ pageText: "Which author wrote Hamlet?\n\nOPTIONS:\nA. Dickens\nB. Shakespeare", mode: "choice", subject: "English" }, () => [{ text: "CHOICE: B" }]);
+  assert.strictEqual(budget(choice), 1024);
+  assert.strictEqual(cap(choice), 8192);
+  const simple = await exchange({ ...page, subject: "Math" });
+  assert.strictEqual(budget(simple), 2048);
+  const word = await exchange({ pageText: "You invest $500 at 4% compound interest, compounded monthly. What is the total after 3 years?", mode: "solve", subject: "Math" });
+  assert.strictEqual(budget(word), 4096);
+  const figure = await exchange({ pageText: "You invest $500 at 4% compound interest, compounded monthly. What is the total after 3 years?", mode: "solve", subject: "Math", images: [PNG] });
+  assert.strictEqual(budget(figure), 8192);
+  assert.ok(cap(figure) >= 8192 + 16384, `cap ${cap(figure)} leaves room for the answer after thinking`);
+  const twoPics = await exchange({ pageText: "Describe how the two paintings differ in mood.", mode: "solve", subject: "English", images: [PNG, PNG] });
+  assert.strictEqual(budget(twoPics), 2048);
+});
+
 module.exports = tests;
