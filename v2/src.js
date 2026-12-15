@@ -773,7 +773,7 @@ STEP: [reasoning 2]`
 
       const data = await res.json();
       if (data.error) throw new Error(data.error);
-      return data.result;
+      return tidyReply(data.result);
     } catch (e) {
       e.fromWorker = true;
       throw e;
@@ -798,6 +798,19 @@ STEP: [reasoning 2]`
     return t.length > 4000 ? t.slice(0, 4000) : t;
   }
 
+  // The worker tidies replies already; this covers an older worker or a model having an off day:
+  // "**Answer:** 5", "- Step 2: x", "Box 3) y" and ``` fences -> "ANSWER: 5", "STEP 2: x", "BOX 3: y"
+  const MARKER_RE = /^\s*(?:[>•-]\s*|\*\s+)*(\*\*|__)?\s*(answer|type|step|choice|box)\s*(\d+)?\s*(?:\*\*|__)?\s*([:.)-])\s*(?:\*\*|__)?(.*)$/i;
+
+  function tidyReply(raw) {
+    return String(raw ?? "").split("\n").filter(l => !/^\s*```/.test(l)).map(line => {
+      const m = MARKER_RE.exec(line);
+      if (!m || (m[4] !== ":" && !m[3])) return line;
+      const rest = (m[1] ? m[5].replace(/\s*(?:\*\*|__)\s*$/, "") : m[5]).trim();
+      return `${m[2].toUpperCase()}${m[3] ? ` ${m[3]}` : ""}: ${rest}`;
+    }).join("\n");
+  }
+
   function parseResponse(text) {
     const lines = text.split("\n").map(l => l.trim()).filter(Boolean);
     let answer = "", type = "";
@@ -805,7 +818,8 @@ STEP: [reasoning 2]`
     for (const line of lines) {
       if (line.startsWith("ANSWER:")) answer = line.replace("ANSWER:", "").trim();
       else if (line.startsWith("TYPE:")) type = line.replace("TYPE:", "").trim();
-      else if (line.startsWith("STEP:")) parsedSteps.push(line.replace("STEP:", "").trim());
+      // a single question's steps sometimes come numbered ("STEP 2:")
+      else if (/^STEP\s*\d*:/.test(line)) parsedSteps.push(line.replace(/^STEP\s*\d*:/, "").trim());
     }
     type = /^none$/i.test(type) ? "" : type;
     // model skipped TYPE: fall back to the answer with the latex stripped

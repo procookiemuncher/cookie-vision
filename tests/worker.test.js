@@ -454,4 +454,35 @@ test("page: a box with nothing special about it adds no format line", async () =
   noErrors(p);
 });
 
+// ── reply parsing in the bookmarklet ───────────────────────
+test("page: bold, bulleted, numbered or fenced reply lines still parse (older worker)", async () => {
+  const p = await load(`<p>What is 1/2 + 1/4? Show the work.</p><input id="x" type="text">`, {
+    reply: () => "```\n**Answer:** $\\frac{3}{4}$\n**Type:** 3/4\n- Step 1: $\\frac{1}{2} + \\frac{1}{4}$\n* STEP 2: $= \\frac{3}{4}$\n```",
+  });
+  await p.press("S");
+  await p.press("H");
+  assert.strictEqual(p.doc.getElementById("__ss_counter__").textContent, "2/3", "answer + both steps");
+  await p.press("T");
+  assert.strictEqual(p.doc.getElementById("x").value, "3/4");
+  noErrors(p);
+
+  const c = await load(`
+    <p>Which number is prime?</p>
+    <label><input type="radio" name="q">4</label><label><input type="radio" name="q">7</label><label><input type="radio" name="q">9</label>`,
+    { reply: () => "**Choice:** B\n- Step: 7 has no divisors" });
+  await c.press("S");
+  assert.deepStrictEqual(c.marked().map(el => el.textContent.trim()), ["7"]);
+  noErrors(c);
+
+  const b = await load(`
+    <div class="row"><label for="q1">1) 3 + 4 =</label><input id="q1" type="text"></div>
+    <div class="row"><label for="q2">2) 6 x 7 =</label><input id="q2" type="text"></div>`,
+    { reply: () => "**Box 1:** 7\n**Box 2)** 42\nStep 2: $6 \\times 7 = 42$" });
+  await b.press("S");
+  b.doc.getElementById("q2").focus();
+  await b.press("T");
+  assert.strictEqual(b.doc.getElementById("q2").value, "42");
+  noErrors(b);
+});
+
 module.exports = tests;
