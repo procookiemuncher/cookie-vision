@@ -93,7 +93,7 @@ async function load(html, { reply = () => "ANSWER: 4\nTYPE: 4\nSTEP: x", setup, 
     const all = [...doc.querySelectorAll("*")];
     return dashes.map(d => {
       const top = parseFloat(d.style.top);
-      return all.find(el => Math.abs(el.getBoundingClientRect().top + 10 - 10 - top) < 1);
+      return all.find(el => Math.abs(el.getBoundingClientRect().top + 10 - 7 - top) < 1);
     });
   };
 
